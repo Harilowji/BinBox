@@ -158,24 +158,23 @@ impl WeManager {
 
     /// Lấy thông tin wallpaper hiện tại
     pub fn get_current(&self, app: &AppHandle) -> Result<Option<WeWallpaperInfo>, String> {
-        let cached = self.last_info.lock().map_err(|e| e.to_string())?.clone();
-        if cached.is_some() {
-            return Ok(cached);
-        }
-
         let Some(we_dir) = detect_we_dir() else {
+            if let Ok(mut lock) = self.last_info.lock() {
+                *lock = None;
+            }
             return Ok(None);
         };
         let Some(config_path) = get_config_file(&we_dir) else {
+            if let Ok(mut lock) = self.last_info.lock() {
+                *lock = None;
+            }
             return Ok(None);
         };
 
         let cache_dir = get_cache_dir(app)?;
         let info = parse_active_wallpaper(&config_path, &cache_dir).ok();
-        if let Some(ref i) = info {
-            let mut lock = self.last_info.lock().map_err(|e| e.to_string())?;
-            *lock = Some(i.clone());
-        }
+        let mut lock = self.last_info.lock().map_err(|e| e.to_string())?;
+        *lock = info.clone();
 
         Ok(info)
     }

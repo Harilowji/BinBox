@@ -6,6 +6,20 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-02
+
+> Reliability & AI/Editor workflow polish: native clipboard reliability, updated 1-click update script, AI Agent & code editor fixes, and Wallpaper Engine resync refinements.
+
+### Added
+- **1-Click Update Script**: Added `update.bat` and `scripts/update-and-push.ps1` with toolchain detection and `WebView2Loader.dll` deployment.
+- **Native Win32 Clipboard & Terminal Context Menu**: Added Win32 clipboard integration (`app_clipboard_read_text`, `app_clipboard_write_text`), physical keycode shortcut matching, and terminal context menu actions.
+
+### Fixed
+- **Release Metadata Sync**: Updated `app/package-lock.json` and `CHANGELOG.md` to `0.2.4`, updated `HeroGlassDashboard` version badge to `v0.2.4`, and fixed `scripts/update-and-push.ps1` Sameko-GCC path and MSVC detection.
+- **AI Agent Panel**: Fixed offline assistant overwrite and missing fallback branches, preserved unlabelled fenced code blocks, surfaced remote API errors with safe local Ollama offline fallback, replaced `prompt()`/`alert()` with inline Save-to-File UI, used native clipboard copy, and auto-targeted or opened a terminal on **Run in Terminal**.
+- **Preview & Code Editor**: Synced editor gutter scrolling, fixed `isDirty` handling on edit toggles and file switches, and sanitized external links in `MarkdownPreview`.
+- **Terminal, UI & Backend Stability**: Guarded duplicate DOM paste events and `.panel-head` focus stealing in `TerminalPanel`, corrected `Ctrl+Tab` tooltip in `PanelHeader`, unified clipboard copy in `ExplorerPanel`, honored `--term-opacity` in unified-background glass mode, guarded async Tauri listeners in `BackgroundLayer`, bypassed stale cache on Wallpaper Engine rescan, added Win32 `GlobalFree` cleanup guards, made PTY shell detection case-insensitive, skipped unrunnable 0-byte `WindowsApps\pwsh.exe` aliases with automatic PowerShell/cmd ConPTY fallback and live shell title detection, and enabled GNU Tauri production builds in `scripts/update-and-push.ps1`.
+
 ## [0.2.3] - 2026-09-30
 
 > Ergonomics upgrade: Hero Glass Dashboard, 5-tab Settings overhaul, Sameko-inspired curated color presets, smart dock anti-occlusion, and terminal font/cursor customization.

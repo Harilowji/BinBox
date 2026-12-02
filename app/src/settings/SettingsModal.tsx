@@ -348,14 +348,22 @@ export function SettingsModal({ onClose }: Props) {
                         note="Check active Wallpaper Engine wallpaper state."
                         action="Rescan"
                         onClick={() => {
-                          invoke<WeWallpaperInfo | null>("we_get_current")
+                          setWeError(null);
+                          invoke("we_set_active", { active: true })
+                            .then(() => invoke<WeWallpaperInfo | null>("we_get_current"))
                             .then((info) => {
                               if (info) {
                                 setWeInfo(info);
                                 setWeConnected(true);
+                                setWeError(null);
+                              } else {
+                                setWeInfo(null);
+                                setWeConnected(false);
+                                setWeError("No active Wallpaper Engine wallpaper detected.");
                               }
                             })
                             .catch((err) => {
+                              setWeConnected(false);
                               setWeError(String(err));
                             });
                         }}

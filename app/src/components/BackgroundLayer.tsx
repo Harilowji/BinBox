@@ -18,6 +18,7 @@ export function BackgroundLayer() {
 
   // 1. Quản lý vòng đời (Conditional Lifecycle) của backend Wallpaper Engine
   useEffect(() => {
+    let cancelled = false;
     let unlistenPalette: (() => void) | null = null;
     let unlistenChange: (() => void) | null = null;
 
@@ -25,10 +26,12 @@ export function BackgroundLayer() {
       // Bật tiến trình giám sát native trong Rust
       invoke("we_set_active", { active: true })
         .then(() => {
+          if (cancelled) return;
           setWeConnected(true);
           setWeError(null);
         })
         .catch((err) => {
+          if (cancelled) return;
           setWeConnected(false);
           setWeError(String(err));
         });
@@ -36,23 +39,28 @@ export function BackgroundLayer() {
       // Lấy trạng thái hiện tại ngay lập tức
       invoke<WeWallpaperInfo | null>("we_get_current")
         .then((info) => {
+          if (cancelled) return;
           if (info) {
             setWeInfo(info);
             setWeConnected(true);
-            if (weSyncColors) {
+            if (useBackgroundStore.getState().background.weSyncColors) {
               const thumb = info.thumbnail_path || (!info.is_video ? info.media_path : null);
               if (thumb) {
                 void setCustomWallpaper(thumb);
               }
             }
+          } else {
+            setWeInfo(null);
           }
         })
         .catch((err) => {
+          if (cancelled) return;
           setWeError(String(err));
         });
 
       // Lắng nghe sự kiện cập nhật từ Rust notify watcher
       listen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
+        if (cancelled) return;
         const info = event.payload;
         setWeInfo(info);
         setWeConnected(true);
@@ -63,14 +71,23 @@ export function BackgroundLayer() {
           }
         }
       }).then((fn) => {
-        unlistenPalette = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenPalette = fn;
+        }
       });
 
       listen<WeWallpaperInfo>("wallpaper-engine:changed", (event) => {
+        if (cancelled) return;
         setWeInfo(event.payload);
         setWeConnected(true);
       }).then((fn) => {
-        unlistenChange = fn;
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenChange = fn;
+        }
       });
     } else {
       // Hủy tiến trình giám sát trong Rust ngay lập tức để duy trì 0.0% CPU
@@ -78,10 +95,19 @@ export function BackgroundLayer() {
     }
 
     return () => {
+      cancelled = true;
       unlistenPalette?.();
       unlistenChange?.();
     };
-  }, [mode, weSyncColors, setWeInfo, setWeConnected, setWeError]);
+  }, [mode, setWeInfo, setWeConnected, setWeError]);
+
+  useEffect(() => {
+    if (mode !== "wallpaper_engine" || !weSyncColors || !weInfo) return;
+    const thumb = weInfo.thumbnail_path || (!weInfo.is_video ? weInfo.media_path : null);
+    if (thumb) {
+      void setCustomWallpaper(thumb);
+    }
+  }, [mode, weSyncColors, weInfo]);
 
   // 2. Gắn hook kiểm tra cửa sổ: Tự động pause video khi mất focus / minimize
   useEffect(() => {
@@ -89,6 +115,7 @@ export function BackgroundLayer() {
       return;
     }
 
+    let cancelled = false;
     const handleFocus = () => {
       videoRef.current?.play().catch(() => {});
     };
@@ -113,13 +140,22 @@ export function BackgroundLayer() {
     let unlistenBlur: (() => void) | null = null;
 
     listen("tauri://focus", handleFocus).then((fn) => {
-      unlistenFocus = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenFocus = fn;
+      }
     });
     listen("tauri://blur", handleBlur).then((fn) => {
-      unlistenBlur = fn;
+      if (cancelled) {
+        fn();
+      } else {
+        unlistenBlur = fn;
+      }
     });
 
     return () => {
+      cancelled = true;
       window.removeEventListener("focus", handleFocus);
       window.removeEventListener("blur", handleBlur);
       document.removeEventListener("visibilitychange", handleVisibility);

@@ -2,13 +2,11 @@ pub mod detector;
 pub mod parser;
 pub mod watcher;
 
-pub use parser::WeWallpaperInfo;
 pub use watcher::*;
 
 #[cfg(test)]
 mod tests {
     use super::detector::*;
-    use super::parser::*;
 
     #[test]
     fn test_detect_we_dir_if_present() {

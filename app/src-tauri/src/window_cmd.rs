@@ -214,6 +214,7 @@ pub fn app_clipboard_write_text(text: String) -> Result<(), String> {
             fn EmptyClipboard() -> i32;
             fn SetClipboardData(uFormat: u32, hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
             fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut std::ffi::c_void;
+            fn GlobalFree(hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
             fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut u16;
             fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
         }
@@ -230,7 +231,11 @@ pub fn app_clipboard_write_text(text: String) -> Result<(), String> {
                     if !ptr.is_null() {
                         std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
                         let _ = GlobalUnlock(h);
-                        let _ = SetClipboardData(CF_UNICODETEXT, h);
+                        if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                            let _ = GlobalFree(h);
+                        }
+                    } else {
+                        let _ = GlobalFree(h);
                     }
                 }
                 let _ = CloseClipboard();
@@ -245,10 +250,34 @@ pub fn app_clipboard_write_text(text: String) -> Result<(), String> {
 pub fn app_launch_dev_update() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        use std::path::PathBuf;
         use std::process::Command;
-        let script_path = r"D:\Project\01_My_GitHub_Repos\BinBox\update.bat";
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(cwd) = std::env::current_dir() {
+            for anc in cwd.ancestors() {
+                candidates.push(anc.join("update.bat"));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for anc in exe.ancestors() {
+                candidates.push(anc.join("update.bat"));
+            }
+        }
+        candidates.push(PathBuf::from(r"D:\Project\01_My_GitHub_Repos\BinBox\update.bat"));
+
+        let script_path = candidates
+            .into_iter()
+            .find(|p| p.is_file())
+            .ok_or_else(|| "Không tìm thấy tập lệnh update.bat trong thư mục dự án.".to_string())?;
+
         Command::new("cmd")
-            .args(["/c", "start", "BinBox Studio - Auto Update & GitHub Push", script_path])
+            .args([
+                "/c",
+                "start",
+                "BinBox Studio - Auto Update & GitHub Push",
+                &script_path.to_string_lossy(),
+            ])
             .spawn()
             .map_err(|e| e.to_string())?;
     }

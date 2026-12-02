@@ -144,7 +144,7 @@ export function PanelHeader({ panelKey, kind, icon, title, subtitle, chips, acti
     },
     {
       id: "next-panel",
-      label: "Go to next panel (Ctrl+Shift+Tab)",
+      label: "Go to next panel (Ctrl+Tab)",
       icon: <ChevronRight size={ICON + 1} />,
       onClick: () => move(1),
     },

@@ -102,7 +102,7 @@ export function HeroGlassDashboard({
           <div className="hero-brand-badge chamfer-tr">
             <span className="brand-dot live" />
             <span>BINBOX STUDIO</span>
-            <span className="hero-badge-ver">v0.2.3</span>
+            <span className="hero-badge-ver">v0.2.4</span>
           </div>
 
           <div className="hero-clock" aria-label={`Current time: ${timeStr}`}>

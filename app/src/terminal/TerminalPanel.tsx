@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { usePty } from "./usePty";
 import { useSessions } from "../store/sessions";
@@ -37,8 +37,9 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
 
   const { menu, openMenu, closeMenu } = useContextMenu();
 
-  const focusTerminal = useCallback(() => {
+  const focusTerminal = useCallback((e?: React.MouseEvent) => {
     if (panelKey) useSessions.getState().focus(panelKey);
+    if (e && (e.target as HTMLElement | null)?.closest(".panel-head")) return;
     term.current?.focus();
   }, [panelKey, term]);
 
@@ -155,14 +156,27 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
     if (panelKey && liveCwd && liveCwd !== cwd) updatePanel(panelKey, { cwd: liveCwd });
   }, [panelKey, liveCwd, cwd, updatePanel]);
 
+  const [detectedShell, setDetectedShell] = useState<string | null>(() => cachedDefaultShell);
+  useEffect(() => {
+    if (shell || detectedShell) return;
+    let alive = true;
+    resolveDefaultShell().then((resolved) => {
+      if (alive && resolved) setDetectedShell(resolved);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [shell, detectedShell]);
+
   const lastBlock = blocks.length > 0 ? blocks[blocks.length - 1] : null;
-  const title = appTitle(running, shell);
+  const title = appTitle(running, shell ?? detectedShell ?? undefined);
 
   // Lắng nghe sự kiện paste từ DOM (kể cả khi WebView2 dispatch DOM paste)
   useEffect(() => {
     const el = host.current;
     if (!el) return;
     const handleDomPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
       const text = e.clipboardData?.getData("text");
       if (text && term.current) {
         e.preventDefault();
@@ -331,7 +345,11 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
               </span>
             )}
             {state === "exited" && <span className="chip err">shell exited</span>}
-            {state === "error" && <span className="chip err">{error}</span>}
+            {state === "error" && (
+              <span className="chip err" title={error}>
+                {error}
+              </span>
+            )}
           </>
         }
       />
@@ -368,7 +386,26 @@ function appTitle(running: string | null, shell?: string): string {
     const first = afterPrompt.trim().split(/\s+/)[0];
     if (first) return baseName(first);
   }
-  return baseName(shell ?? "pwsh");
+  return baseName(shell ?? "powershell");
+}
+
+let cachedDefaultShell: string | null = null;
+let defaultShellPromise: Promise<string | null> | null = null;
+
+function resolveDefaultShell(): Promise<string | null> {
+  if (cachedDefaultShell) return Promise.resolve(cachedDefaultShell);
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+    return Promise.resolve(null);
+  }
+  if (!defaultShellPromise) {
+    defaultShellPromise = invoke<{ shell?: string }>("system_info")
+      .then((info) => {
+        cachedDefaultShell = info?.shell ? baseName(info.shell) : null;
+        return cachedDefaultShell;
+      })
+      .catch(() => null);
+  }
+  return defaultShellPromise;
 }
 
 function baseName(p: string): string {

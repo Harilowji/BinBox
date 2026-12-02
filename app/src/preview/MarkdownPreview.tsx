@@ -1,4 +1,19 @@
 import React from "react";
+import { invoke } from "@tauri-apps/api/core";
+
+function safeMarkdownHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("#") || trimmed.startsWith("/")) return trimmed;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:"
+      ? trimmed
+      : null;
+  } catch {
+    return null;
+  }
+}
 
 type Props = {
   content: string;
@@ -182,11 +197,29 @@ function renderInline(text: string): React.ReactNode[] {
     // Link [text](url)
     const linkMatch = remaining.match(/^\[([^\]]+)\]\(([^)]+)\)/);
     if (linkMatch) {
-      parts.push(
-        <a key={key++} href={linkMatch[2]} target="_blank" rel="noreferrer">
-          {linkMatch[1]}
-        </a>,
-      );
+      const safeHref = safeMarkdownHref(linkMatch[2]);
+      if (safeHref) {
+        parts.push(
+          <a
+            key={key++}
+            href={safeHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              if (!safeHref.startsWith("#")) {
+                e.preventDefault();
+                invoke("fs_open_external", { path: safeHref }).catch(() => {
+                  window.open(safeHref, "_blank", "noopener,noreferrer");
+                });
+              }
+            }}
+          >
+            {linkMatch[1]}
+          </a>,
+        );
+      } else {
+        parts.push(<span key={key++}>{linkMatch[1]}</span>);
+      }
       remaining = remaining.slice(linkMatch[0].length);
       continue;
     }

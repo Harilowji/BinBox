@@ -3,6 +3,48 @@ import { Bot, Check, Copy, FilePlus, Play, RefreshCw, Send, Settings, Sparkles, 
 import { invoke } from "@tauri-apps/api/core";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 import { useSessions } from "../store/sessions";
+import { writeClipboardText } from "../terminal/clipboard";
+
+const LANG_EXT_MAP: Record<string, string> = {
+  bash: "sh",
+  sh: "sh",
+  zsh: "sh",
+  powershell: "ps1",
+  ps1: "ps1",
+  pwsh: "ps1",
+  bat: "bat",
+  cmd: "cmd",
+  ts: "ts",
+  typescript: "ts",
+  tsx: "tsx",
+  js: "js",
+  javascript: "js",
+  jsx: "jsx",
+  json: "json",
+  rs: "rs",
+  rust: "rs",
+  py: "py",
+  python: "py",
+  css: "css",
+  html: "html",
+  md: "md",
+  markdown: "md",
+  yml: "yml",
+  yaml: "yaml",
+  toml: "toml",
+  sql: "sql",
+};
+
+function suggestFileName(code: string, lang: string): string {
+  if (code.includes("BINBOX_") || (/^[A-Z0-9_]+=/m.test(code) && lang.toLowerCase() === "text")) {
+    return ".env";
+  }
+  const ext = LANG_EXT_MAP[lang.toLowerCase()];
+  if (!ext) return "snippet.txt";
+  return ext === "sh" || ext === "ps1" || ext === "bat" || ext === "cmd"
+    ? `script.${ext}`
+    : `snippet.${ext}`;
+}
 
 type Message = {
   id: string;
@@ -56,9 +98,13 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [ranCmdId, setRanCmdId] = useState<string | null>(null);
   const [savedFileId, setSavedFileId] = useState<string | null>(null);
+  const [savingBlock, setSavingBlock] = useState<{ id: string; code: string } | null>(null);
+  const [saveFileName, setSaveFileName] = useState("");
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const saveInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     try {
@@ -87,63 +133,89 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     setLoading(true);
 
     try {
-      // Thử gọi OpenAI-compatible endpoint (Ollama local hoặc API cloud)
-      if (config.endpoint && (config.apiKey || config.endpoint.includes("localhost") || config.endpoint.includes("127.0.0.1"))) {
-        const res = await fetch(`${config.endpoint.replace(/\/+$/, "")}/chat/completions`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-          },
-          body: JSON.stringify({
-            model: config.model,
-            messages: [
-              {
-                role: "system",
-                content:
-                  "Bạn là BinBox AI Assistant, trợ lý thông minh tích hợp sẵn trong BinBox Tiling Workspace trên Windows. Khi cung cấp câu lệnh terminal hoặc mã nguồn, hãy bao bọc trong code block (```bash hoặc ```rust/ts...). Trả lời ngắn gọn, chuẩn xác và thân thiện bằng tiếng Việt.",
-              },
-              ...messages.map((m) => ({ role: m.role, content: m.content })),
-              { role: "user", content: textToSend },
-            ],
-            temperature: 0.7,
-          }),
-        });
+      const trimmedEndpoint = config.endpoint.trim().replace(/\/+$/, "");
+      const hasApiKey = Boolean(config.apiKey.trim());
+      const isLocalEndpoint = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(trimmedEndpoint);
 
-        if (res.ok) {
-          const data = await res.json();
-          const assistantReply =
-            data.choices?.[0]?.message?.content || "Không nhận được phản hồi từ mô hình AI.";
-          setMessages((prev) => [
-            ...prev,
-            {
-              id: `msg_${Date.now()}_a`,
-              role: "assistant",
-              content: assistantReply,
-              timestamp: Date.now(),
+      // Thử gọi OpenAI-compatible endpoint (Ollama local hoặc API cloud)
+      if (trimmedEndpoint && (hasApiKey || isLocalEndpoint)) {
+        const controller = new AbortController();
+        const timeoutMs = !hasApiKey && isLocalEndpoint ? 3500 : 30000;
+        const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+        try {
+          const res = await fetch(`${trimmedEndpoint}/chat/completions`, {
+            method: "POST",
+            signal: controller.signal,
+            headers: {
+              "Content-Type": "application/json",
+              ...(hasApiKey ? { Authorization: `Bearer ${config.apiKey.trim()}` } : {}),
             },
-          ]);
-          setLoading(false);
-          return;
+            body: JSON.stringify({
+              model: config.model || "gpt-3.5-turbo",
+              messages: [
+                {
+                  role: "system",
+                  content:
+                    "Bạn là BinBox AI Assistant, trợ lý thông minh tích hợp sẵn trong BinBox Tiling Workspace trên Windows. Khi cung cấp câu lệnh terminal hoặc mã nguồn, hãy bao bọc trong code block (```bash hoặc ```rust/ts...). Trả lời ngắn gọn, chuẩn xác và thân thiện bằng tiếng Việt.",
+                },
+                ...messages.slice(-6).map((m) => ({ role: m.role, content: m.content })),
+                { role: "user", content: textToSend },
+              ],
+              temperature: 0.7,
+            }),
+          });
+
+          if (res.ok) {
+            const data = await res.json();
+            const assistantReply =
+              data.choices?.[0]?.message?.content || "Không nhận được phản hồi từ mô hình AI.";
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `msg_${Date.now()}_a`,
+                role: "assistant",
+                content: assistantReply,
+                timestamp: Date.now(),
+              },
+            ]);
+            return;
+          }
+
+          const errText = await res.text().catch(() => "");
+          if (hasApiKey || !isLocalEndpoint) {
+            throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ""}`);
+          }
+        } catch (fetchErr) {
+          if (hasApiKey || !isLocalEndpoint) {
+            throw fetchErr;
+          }
+          // Ollama local chưa chạy và không có API key -> chuyển sang Offline Assistant
+        } finally {
+          window.clearTimeout(timer);
         }
       }
 
       // Chế độ Smart Assistant mẫu (offline mode / khi chưa cấu hình API key hoặc chưa bật Ollama)
-      await new Promise((r) => setTimeout(r, 600));
+      await new Promise((r) => setTimeout(r, 350));
       let demoResponse = "";
 
       const lower = textToSend.toLowerCase();
       if (lower.includes("git") || lower.includes("status")) {
         demoResponse =
-          "Dưới đây là câu lệnh kiểm tra trạng thái Git hiện tại:\n\n```bash\ngit status\n```\n\nBạn có thể bấm nút **Chạy trong Terminal** bên dưới khối lệnh để thực thi ngay!";
+          "Dưới đây là câu lệnh kiểm tra trạng thái Git hiện tại:\n\n```bash\ngit status -sb\n```\n\nBạn có thể bấm nút **Run in Terminal** bên dưới khối lệnh để thực thi ngay!";
       } else if (lower.includes("dev") || lower.includes("chạy") || lower.includes("server")) {
         demoResponse =
           "Để khởi động ứng dụng trong môi trường phát triển (Dev Server), hãy chạy lệnh:\n\n```bash\nnpm run dev\n```\n\nLệnh này sẽ khởi động Vite dev server trên cổng 1420.";
       } else if (lower.includes("env") || lower.includes("tạo file") || lower.includes("cấu hình")) {
         demoResponse =
-          "Dưới đây là nội dung file cấu hình mẫu `.env`:\n\n```text\n# BinBox Environment Configuration\nPORT=3000\nNODE_ENV=development\nBINBOX_WORKSPACE_MODE=spiral\nAPI_SECRET_KEY=your_secret_key_here\n```\n\nBạn có thể bấm nút **Lưu vào File** bên dưới để ghi thẳng file này vào dự án!";
+          "Dưới đây là nội dung file cấu hình mẫu `.env`:\n\n```text\n# BinBox Environment Configuration\nPORT=3000\nNODE_ENV=development\nBINBOX_WORKSPACE_MODE=spiral\nAPI_SECRET_KEY=your_secret_key_here\n```\n\nBạn có thể bấm nút **Save to File** bên dưới để ghi thẳng file này vào dự án!";
+      } else if (lower.includes("tối ưu") || lower.includes("hiệu năng") || lower.includes("react") || lower.includes("tauri")) {
         demoResponse =
-          `Tôi đã nhận yêu cầu của bạn: "${textToSend}".\n\n💡 **Gợi ý:** Để kích hoạt mô hình AI thật sự (LLM), bạn có thể bấm vào nút **Cài đặt AI** (biểu tượng bánh răng ở góc trên) để nhập API Key hoặc kết nối với Ollama local (\`http://localhost:11434/v1\`).\n\nDưới đây là câu lệnh hữu ích bạn có thể thử ngay:\n\n\`\`\`bash\nGet-ChildItem -Directory\n\`\`\``;
+          "Các bước tối ưu hóa hiệu năng thực tế cho **React + Tauri**:\n\n1. **Giảm re-render**: Tách state thay đổi liên tục (resize, scroll, audio level) khỏi component gốc.\n2. **Quản lý GPU/WebGL**: Giải phóng `WebglAddon` trên workspace ẩn và tạm dừng video nền khi cửa sổ mất focus.\n3. **Tối ưu IPC**: Batch chunk terminal và kiểm tra định kỳ qua `npm run check`.\n\n```bash\nnpm run check\n```";
+      } else {
+        demoResponse =
+          `Tôi đã nhận yêu cầu của bạn: "${textToSend}" (chế độ **Local / Offline Mode**).\n\n💡 **Gợi ý:** Để kích hoạt mô hình AI thật sự (LLM), bấm vào nút **AI Settings** (biểu tượng bánh răng ở góc trên) để nhập API Key hoặc kết nối với Ollama local (\`http://localhost:11434/v1\`).\n\nDưới đây là câu lệnh hữu ích bạn có thể thử ngay:\n\n\`\`\`powershell\nGet-ChildItem -Directory\n\`\`\``;
       }
 
       setMessages((prev) => [
@@ -161,7 +233,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
         {
           id: `msg_${Date.now()}_a`,
           role: "assistant",
-          content: `⚠️ Không thể kết nối tới AI Endpoint: ${err.message || err}.\n\nBạn có thể mở cài đặt AI để kiểm tra địa chỉ API Endpoint và API Key, hoặc sử dụng Ollama local.`,
+          content: `⚠️ Không thể kết nối tới AI Endpoint: ${err.message || err}.\n\nBạn có thể mở cài đặt AI để kiểm tra địa chỉ API Endpoint, API Key và tên Model.`,
           timestamp: Date.now(),
         },
       ]);
@@ -171,34 +243,71 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   };
 
   const runCommandInTerminal = (cmd: string, btnId: string) => {
-    window.dispatchEvent(
-      new CustomEvent("binbox:run-command", {
-        detail: { cmd: cmd.trim() },
-      }),
-    );
+    const cleanCmd = cmd.trim();
+    if (!cleanCmd) return;
+
+    const sessions = useSessions.getState();
+    const activeWs = sessions.workspaces.find((w) => w.id === sessions.activeWorkspaceId);
+    const activePanels = activeWs?.panels ?? sessions.panels;
+    const focusedKey = activeWs?.focused ?? sessions.focused;
+    const focusedPanel = activePanels.find((p) => p.key === focusedKey);
+    const targetTerm =
+      focusedPanel && (focusedPanel.type ?? "terminal") === "terminal"
+        ? focusedPanel
+        : activePanels.find((p) => (p.type ?? "terminal") === "terminal");
+
+    const targetKey = targetTerm?.key ?? sessions.split("row", { type: "terminal" }, panelKey);
+    if (targetKey) {
+      window.dispatchEvent(
+        new CustomEvent("binbox:run-command", {
+          detail: { cmd: cleanCmd, panelKey: targetKey },
+        }),
+      );
+    }
+
     setRanCmdId(btnId);
     setTimeout(() => setRanCmdId(null), 2000);
   };
 
-  const saveSnippetToFile = async (code: string, btnId: string) => {
+  const openSaveSnippetPrompt = (code: string, btnId: string, lang: string) => {
+    setSavingBlock({ id: btnId, code });
+    setSaveFileName(suggestFileName(code, lang));
+    setSaveError(null);
+    setTimeout(() => saveInputRef.current?.focus(), 20);
+  };
+
+  const confirmSaveSnippet = async () => {
+    if (!savingBlock) return;
+    const trimmedName = saveFileName.trim();
+    if (!trimmedName) {
+      setSaveError("Vui lòng nhập tên tệp.");
+      return;
+    }
+    if (trimmedName.includes("..")) {
+      setSaveError("Tên tệp không hợp lệ.");
+      return;
+    }
+
     try {
-      const fileName = prompt("Nhập tên tệp cần lưu:", "snippet.txt");
-      if (!fileName) return;
-
       const cwd = await invoke<string>("fs_cwd").catch(() => ".");
-      const filePath = `${cwd.replace(/[/\\]+$/, "")}/${fileName}`;
+      const normalizedCwd = cwd.replace(/[/\\]+$/, "");
+      const isAbsolute = /^[a-zA-Z]:[/\\]|^[/\\]/.test(trimmedName);
+      const filePath = isAbsolute ? trimmedName : `${normalizedCwd}/${trimmedName.replace(/^[/\\]+/, "")}`;
 
-      await invoke("fs_write_text", { path: filePath, content: code });
+      await invoke("fs_write_text", { path: filePath, content: savingBlock.code });
       useSessions.getState().openPreview(filePath, "row");
-      setSavedFileId(btnId);
+      const savedId = savingBlock.id;
+      setSavingBlock(null);
+      setSaveError(null);
+      setSavedFileId(savedId);
       setTimeout(() => setSavedFileId(null), 2500);
     } catch (e: any) {
-      alert("Lỗi khi lưu file: " + (e.message || e));
+      setSaveError(`Lỗi khi lưu file: ${e?.message || String(e)}`);
     }
   };
 
   const copyToClipboard = (text: string, id: string) => {
-    navigator.clipboard.writeText(text);
+    writeClipboardText(text).catch(() => {});
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
   };
@@ -209,9 +318,18 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
     return parts.map((part, index) => {
       if (part.startsWith("```") && part.endsWith("```")) {
-        const lines = part.slice(3, -3).trim().split("\n");
-        const lang = lines[0]?.trim() || "";
-        const code = (lang ? lines.slice(1) : lines).join("\n");
+        const rawInner = part.slice(3, -3).replace(/\r\n/g, "\n");
+        const firstNl = rawInner.indexOf("\n");
+        let lang = "";
+        let code = rawInner;
+        if (firstNl !== -1) {
+          const header = rawInner.slice(0, firstNl).trim();
+          if (/^[a-zA-Z0-9_+#.-]+$/.test(header)) {
+            lang = header;
+            code = rawInner.slice(firstNl + 1);
+          }
+        }
+        code = code.replace(/^\n+|\n+$/g, "");
         const blockId = `${msgId}_b${index}`;
 
         return (
@@ -238,13 +356,50 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
                 <button
                   className="ai-action-btn"
                   title="Lưu thành file và mở trong Workspace"
-                  onClick={() => saveSnippetToFile(code, blockId)}
+                  onClick={() => openSaveSnippetPrompt(code, blockId, lang)}
                 >
                   {savedFileId === blockId ? <Check size={12} /> : <FilePlus size={12} />}
                   <span>{savedFileId === blockId ? "Saved" : "Save to File"}</span>
                 </button>
               </div>
             </div>
+            {savingBlock?.id === blockId && (
+              <div className="ai-save-bar">
+                <div className="ai-save-row">
+                  <input
+                    ref={saveInputRef}
+                    type="text"
+                    className="ai-save-input"
+                    value={saveFileName}
+                    placeholder="snippet.txt"
+                    onChange={(e) => setSaveFileName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void confirmSaveSnippet();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        setSavingBlock(null);
+                        setSaveError(null);
+                      }
+                    }}
+                  />
+                  <button className="ai-action-btn primary" onClick={() => void confirmSaveSnippet()}>
+                    Save
+                  </button>
+                  <button
+                    className="ai-action-btn"
+                    onClick={() => {
+                      setSavingBlock(null);
+                      setSaveError(null);
+                    }}
+                  >
+                    Cancel
+                  </button>
+                </div>
+                {saveError && <div className="ai-save-err">{saveError}</div>}
+              </div>
+            )}
             <pre className="ai-code-pre">
               <code>{code}</code>
             </pre>

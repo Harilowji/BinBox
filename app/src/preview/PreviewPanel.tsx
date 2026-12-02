@@ -33,9 +33,18 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
   const [viewMode, setViewMode] = useState<"rendered" | "raw" | "edit">("rendered");
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
 
   const ext = getExtension(path);
   const detectedType = detectType(ext, mode);
+
+  useEffect(() => {
+    setIsDirty(false);
+    isDirtyRef.current = false;
+    setSaveStatus("idle");
+    setDimensions(null);
+    setViewMode(detectedType === "text" ? "raw" : "rendered");
+  }, [path, detectedType]);
 
   useEffect(() => {
     let cancelled = false;
@@ -180,7 +189,9 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
         if (viewMode === "edit") {
           setViewMode(detectedType === "text" ? "raw" : "rendered");
         } else {
-          setEditContent(content);
+          if (!isDirty) {
+            setEditContent(content);
+          }
           setViewMode("edit");
           setTimeout(() => textareaRef.current?.focus(), 50);
         }
@@ -241,7 +252,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
           <>
             {viewMode === "edit" ? (
               <div className="binbox-editor">
-                <div className="binbox-editor-gutter" aria-hidden="true">
+                <div ref={gutterRef} className="binbox-editor-gutter" aria-hidden="true">
                   {Array.from({ length: lineCount }).map((_, i) => (
                     <div key={i + 1} className="binbox-editor-line-no">
                       {i + 1}
@@ -254,6 +265,11 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
                   value={editContent}
                   onChange={handleTextareaChange}
                   onKeyDown={handleKeyDown}
+                  onScroll={(e) => {
+                    if (gutterRef.current) {
+                      gutterRef.current.scrollTop = e.currentTarget.scrollTop;
+                    }
+                  }}
                   spellCheck={false}
                   autoCapitalize="off"
                   autoComplete="off"

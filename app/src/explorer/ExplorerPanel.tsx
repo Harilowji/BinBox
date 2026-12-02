@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { useSessions } from "../store/sessions";
+import { writeClipboardText } from "../terminal/clipboard";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 import { usePanelWidth } from "../panel/usePanelWidth";
 import { FileIcon, defaultStyles, type FileIconProps } from "react-file-icon";
@@ -239,8 +240,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
     split(d, { type: "terminal", cwd: dir }, panelKey);
 
   const copyPath = (p: string) => {
-    navigator.clipboard
-      .writeText(p)
+    writeClipboardText(p)
       .then(() => {
         setCopied(true);
         if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);

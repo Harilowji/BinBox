@@ -14,6 +14,20 @@ import { readClipboardText, writeClipboardText } from "./clipboard";
 export type PtyState = "starting" | "running" | "exited" | "error";
 
 const HIDDEN_WEBGL_RELEASE_MS = 700;
+const mountedPtyPanels = new Set<string>();
+const queuedPanelCommands = new Map<string, string[]>();
+
+if (typeof window !== "undefined") {
+  window.addEventListener("binbox:run-command", (e: Event) => {
+    const custom = e as CustomEvent<{ cmd: string; panelKey?: string }>;
+    const key = custom.detail?.panelKey;
+    const cmd = custom.detail?.cmd;
+    if (!key || !cmd || mountedPtyPanels.has(key)) return;
+    const existing = queuedPanelCommands.get(key) ?? [];
+    existing.push(cmd);
+    queuedPanelCommands.set(key, existing);
+  });
+}
 const IMAGE_PROTOCOL_MARKERS = [
   new Uint8Array([0x1b, 0x50, 0x71]), // SIXEL: ESC P q
   new Uint8Array([0x1b, 0x5d, 0x31, 0x33, 0x33, 0x37, 0x3b, 0x46, 0x69, 0x6c, 0x65, 0x3d]),
@@ -171,10 +185,9 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     const flush = () => {
       flushScheduled = false;
       if (id === null) return;
-      // Output acknowledgements must never pause in a hidden workspace. Otherwise the
-      // backend's back-pressure window fills, throttling the shell until another chunk
-      // happens to arrive after the panel is visible again.
-      if (panelVisibleRef.current && pendingIn.length > 0) {
+      // Output acknowledgements and queued input (including ConPTY's initial ESC[6n cursor
+      // reply and queued run-command payloads) must never stall when a panel is hidden.
+      if (pendingIn.length > 0) {
         const data = pendingIn.splice(0, pendingIn.length);
         invoke("pty_write", { sessionId: id, data }).catch(() => {});
       }
@@ -281,8 +294,12 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
         if (!opts.panelKey || useSessions.getState().focused === opts.panelKey) term.focus();
       })
       .catch((e) => {
-        setError(String(e));
+        const msg = String(e);
+        setError(msg);
         setState("error");
+        if (!disposed) {
+          term.writeln(`\r\n\x1b[31m[Terminal spawn error]\x1b[0m ${msg}`);
+        }
       });
 
     // `fit()` chạy ngay mỗi khung hình để canvas không bị co giãn méo, nhưng `pty_resize`
@@ -464,14 +481,29 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       if (!custom.detail?.cmd) return;
       if (custom.detail.panelKey && custom.detail.panelKey !== panelKeyRef.current) return;
       if (!custom.detail.panelKey && !panelVisibleRef.current) return;
-      const cmdBytes = new TextEncoder().encode(custom.detail.cmd + "\r\n");
+      const cmdBytes = new TextEncoder().encode(custom.detail.cmd + "\r");
       for (let i = 0; i < cmdBytes.length; i++) pendingIn.push(cmdBytes[i]);
       flush();
     };
     window.addEventListener("binbox:run-command", onRunCommand);
 
+    const activePanelKey = panelKeyRef.current;
+    if (activePanelKey) {
+      mountedPtyPanels.add(activePanelKey);
+      const queued = queuedPanelCommands.get(activePanelKey);
+      if (queued && queued.length > 0) {
+        queuedPanelCommands.delete(activePanelKey);
+        for (const cmd of queued) {
+          const cmdBytes = new TextEncoder().encode(cmd + "\r");
+          for (let i = 0; i < cmdBytes.length; i++) pendingIn.push(cmdBytes[i]);
+        }
+        flush();
+      }
+    }
+
     return () => {
       disposed = true;
+      if (activePanelKey) mountedPtyPanels.delete(activePanelKey);
       if (webglReleaseTimer) clearTimeout(webglReleaseTimer);
       visibilityHandlerRef.current = () => undefined;
       clearInterval(poll);

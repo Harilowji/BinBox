@@ -141,6 +141,14 @@ body {
   ) !important;
 }
 
+.app.has-unified-bg:not(.surface-flat) .term {
+  background: color-mix(
+    in srgb,
+    var(--ui-surface-container-lowest, #0a0a0a) calc(var(--term-opacity, 0.65) * 100%),
+    transparent
+  ) !important;
+}
+
 .app.has-unified-bg .panel.terminal-panel .panel-head {
   background: color-mix(
     in srgb,
@@ -3795,4 +3803,46 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   color: var(--ui-on-surface);
   font-size: 12px;
   outline: none;
+}
+
+.ai-save-bar {
+  padding: 8px 10px;
+  background: var(--ui-surface-container-high);
+  border-bottom: 1px solid var(--ui-outline-variant);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ai-save-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-save-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--ui-outline-variant);
+  background: var(--ui-surface-container-lowest);
+  color: var(--ui-on-surface);
+  font-size: 12px;
+  outline: none;
+}
+
+.ai-save-input:focus {
+  border-color: var(--ui-primary);
+}
+
+.ai-action-btn.primary {
+  background: var(--ui-primary);
+  color: var(--ui-on-primary);
+  border-color: var(--ui-primary);
+}
+
+.ai-save-err {
+  font-size: 11px;
+  color: var(--ui-error);
 }
