@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
 import { Folder, Globe, Sparkles, Terminal, ChevronRight, HardDrive } from "lucide-react";
 
 type Props = {
@@ -35,9 +36,15 @@ export function HeroGlassDashboard({
 }: Props) {
   const [now, setNow] = useState<Date>(new Date());
   const [recentProjects, setRecentProjects] = useState<string[]>([]);
+  const [appVersion, setAppVersion] = useState<string>("0.2.5");
 
   useEffect(() => {
     setRecentProjects(getRecentProjects());
+    getVersion()
+      .then((v) => {
+        if (v) setAppVersion(v);
+      })
+      .catch(() => {});
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -102,7 +109,7 @@ export function HeroGlassDashboard({
           <div className="hero-brand-badge chamfer-tr">
             <span className="brand-dot live" />
             <span>BINBOX STUDIO</span>
-            <span className="hero-badge-ver">v0.2.4</span>
+            <span className="hero-badge-ver">v{appVersion}</span>
           </div>
 
           <div className="hero-clock" aria-label={`Current time: ${timeStr}`}>

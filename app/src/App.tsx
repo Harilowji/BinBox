@@ -334,6 +334,19 @@ export default function App() {
         if (event.payload.type === "drop") {
           const paths = event.payload.paths;
           if (paths && paths.length > 0) {
+            const pos = event.payload.position;
+            const dpr = window.devicePixelRatio || 1;
+            const el = pos ? document.elementFromPoint(pos.x / dpr, pos.y / dpr) : null;
+            const termPanel = el?.closest(".terminal-panel") as HTMLElement | null;
+            const panelKey = termPanel?.dataset.panelKey;
+            if (panelKey) {
+              window.dispatchEvent(
+                new CustomEvent("binbox:terminal-drop-files", {
+                  detail: { panelKey, paths },
+                }),
+              );
+              return;
+            }
             openPreview(paths[0], "row");
           }
         }

@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-03
+
+> Terminal media paste & drag-drop upgrade, dependency updates, dynamic version badge, and Win32 clipboard/temp-file safety fixes.
+
+### Added
+- **Terminal Image Paste & Drag-Drop**: Added Win32 clipboard image detection (`app_clipboard_has_image`), PNG/bitmap temp extraction (`app_clipboard_save_image_temp`), and terminal file/image drag-and-drop routing (`app_save_dropped_image_temp`, `Ctrl+V` raw `\x16` image paste, `Alt+V` `\x1bv`, `Ctrl+Shift+Alt+V` fallback path paste).
+
+### Fixed
+- **Multi-Image Drop Collision**: Added an atomic sequence counter to `next_temp_paste_path` so concurrent image drops never overwrite each other within the same millisecond.
+- **Win32 GDI Clipboard Guard**: Added `CreateCompatibleDC` validity check and cleanup in `app_clipboard_save_image_temp`.
+- **Dynamic Dashboard Version Badge**: Updated `HeroGlassDashboard` to query `getVersion()` instead of displaying a hardcoded version string.
+
+### Changed
+- **Dependency Updates**: Updated frontend packages (`@tauri-apps/*`, `react`, `react-dom`, `lucide-react`, `zustand`, `tailwindcss`, `vite`) within SemVer ranges with 0 vulnerabilities.
+
 ## [0.2.4] - 2026-12-02
 
 > Reliability & AI/Editor workflow polish: native clipboard reliability, updated 1-click update script, AI Agent & code editor fixes, and Wallpaper Engine resync refinements.

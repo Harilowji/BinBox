@@ -245,6 +245,270 @@ pub fn app_clipboard_write_text(text: String) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+fn png_clipboard_format() -> u32 {
+    extern "system" {
+        fn RegisterClipboardFormatW(lpszFormat: *const u16) -> u32;
+    }
+    static PNG_NAME: [u16; 4] = [b'P' as u16, b'N' as u16, b'G' as u16, 0];
+    unsafe { RegisterClipboardFormatW(PNG_NAME.as_ptr()) }
+}
+
+#[cfg(target_os = "windows")]
+fn next_temp_paste_path(ext: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let clean_ext = ext.trim_start_matches('.');
+    let final_ext = if clean_ext.is_empty() { "png" } else { clean_ext };
+    std::env::temp_dir().join(format!("binbox-paste-{ts}-{seq}.{final_ext}"))
+}
+
+#[cfg(target_os = "windows")]
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
+        return Err("Invalid RGBA buffer dimensions".into());
+    }
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn adler32(data: &[u8]) -> u32 {
+        const MOD: u32 = 65521;
+        let mut a: u32 = 1;
+        let mut b: u32 = 0;
+        for &byte in data {
+            a = (a + byte as u32) % MOD;
+            b = (b + a) % MOD;
+        }
+        (b << 16) | a
+    }
+
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let row_bytes = (width as usize) * 4;
+    let mut scanlines = Vec::with_capacity((row_bytes + 1) * (height as usize));
+    for y in 0..(height as usize) {
+        scanlines.push(0); // filter type 0 (None)
+        let row_start = y * row_bytes;
+        scanlines.extend_from_slice(&rgba[row_start..row_start + row_bytes]);
+    }
+
+    // Wrap raw scanlines in zlib stored DEFLATE blocks (no compression).
+    let mut zlib = Vec::with_capacity(scanlines.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < scanlines.len() {
+        let remaining = scanlines.len() - offset;
+        let chunk_len = remaining.min(65535);
+        let is_last = offset + chunk_len == scanlines.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        let len_u16 = chunk_len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&scanlines[offset..offset + chunk_len]);
+        offset += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&scanlines).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // color type RGBA
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+/// Kiểm tra nhanh OS Clipboard hiện có chứa dữ liệu ảnh (PNG / DIB / Bitmap) hay không.
+#[tauri::command]
+pub fn app_clipboard_has_image() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        extern "system" {
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+        }
+        const CF_BITMAP: u32 = 2;
+        const CF_DIB: u32 = 8;
+        const CF_DIBV5: u32 = 17;
+        let cf_png = png_clipboard_format();
+        unsafe {
+            let has_img = IsClipboardFormatAvailable(CF_DIB) != 0
+                || IsClipboardFormatAvailable(CF_DIBV5) != 0
+                || IsClipboardFormatAvailable(CF_BITMAP) != 0
+                || (cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0);
+            return Ok(has_img);
+        }
+    }
+    #[allow(unreachable_code)]
+    Ok(false)
+}
+
+/// Lưu ảnh từ Windows Clipboard ra `%TEMP%\binbox-paste-<timestamp>.png` và trả về đường dẫn.
+#[tauri::command]
+pub fn app_clipboard_save_image_temp() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+        };
+        extern "system" {
+            fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
+            fn CloseClipboard() -> i32;
+            fn IsClipboardFormatAvailable(format: u32) -> i32;
+            fn GetClipboardData(uFormat: u32) -> *mut std::ffi::c_void;
+            fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut u16;
+            fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
+            fn GlobalSize(hMem: *mut std::ffi::c_void) -> usize;
+        }
+        const CF_BITMAP: u32 = 2;
+        let cf_png = png_clipboard_format();
+
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                return Err("Cannot open Windows clipboard".into());
+            }
+
+            // 1. Ưu tiên định dạng PNG gốc nếu clipboard có sẵn.
+            if cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0 {
+                let h = GetClipboardData(cf_png);
+                if !h.is_null() {
+                    let size = GlobalSize(h);
+                    let ptr = GlobalLock(h) as *const u8;
+                    if !ptr.is_null() && size > 0 {
+                        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                        let _ = GlobalUnlock(h);
+                        let _ = CloseClipboard();
+                        let dest = next_temp_paste_path("png");
+                        std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+                        return Ok(dest.to_string_lossy().into_owned());
+                    }
+                    if !ptr.is_null() {
+                        let _ = GlobalUnlock(h);
+                    }
+                }
+            }
+
+            // 2. Fallback sang CF_BITMAP (Windows tự chuyển CF_DIB / CF_DIBV5 sang CF_BITMAP).
+            if IsClipboardFormatAvailable(CF_BITMAP) != 0 {
+                let h = GetClipboardData(CF_BITMAP);
+                if !h.is_null() {
+                    let hbmp = HBITMAP(h);
+                    let mut bmp = BITMAP::default();
+                    let obj_res = GetObjectW(
+                        HGDIOBJ(hbmp.0),
+                        std::mem::size_of::<BITMAP>() as i32,
+                        Some(&mut bmp as *mut BITMAP as *mut std::ffi::c_void),
+                    );
+                    if obj_res > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+                        let width = bmp.bmWidth as u32;
+                        let height = bmp.bmHeight as u32;
+                        let mut bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: width as i32,
+                                biHeight: -(height as i32), // top-down
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+                        let screen_dc = GetDC(None);
+                        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+                        if mem_dc.is_invalid() {
+                            let _ = ReleaseDC(None, screen_dc);
+                            let _ = CloseClipboard();
+                            return Err("Failed to create compatible DC for clipboard bitmap".into());
+                        }
+                        let lines = GetDIBits(
+                            mem_dc,
+                            hbmp,
+                            0,
+                            height,
+                            Some(bgra.as_mut_ptr() as *mut std::ffi::c_void),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
+                        let _ = DeleteDC(mem_dc);
+                        let _ = ReleaseDC(None, screen_dc);
+                        let _ = CloseClipboard();
+
+                        if lines > 0 {
+                            let all_zero_alpha = bgra.chunks_exact(4).all(|px| px[3] == 0);
+                            for px in bgra.chunks_exact_mut(4) {
+                                px.swap(0, 2); // BGRA -> RGBA
+                                if all_zero_alpha {
+                                    px[3] = 255;
+                                }
+                            }
+                            let png = encode_rgba_png(width, height, &bgra)?;
+                            let dest = next_temp_paste_path("png");
+                            std::fs::write(&dest, &png).map_err(|e| e.to_string())?;
+                            return Ok(dest.to_string_lossy().into_owned());
+                        }
+                        return Err("Failed to extract bitmap pixels from clipboard".into());
+                    }
+                }
+            }
+
+            let _ = CloseClipboard();
+        }
+        return Err("No image found in Windows clipboard".into());
+    }
+    #[allow(unreachable_code)]
+    Err("Clipboard image save is only supported on Windows".into())
+}
+
+/// Sao chép file ảnh được kéo-thả vào terminal sang `%TEMP%\binbox-paste-<timestamp>.<ext>` và trả về đường dẫn.
+#[tauri::command]
+pub fn app_save_dropped_image_temp(path: String) -> Result<String, String> {
+    let src = std::path::Path::new(&path);
+    if !src.is_file() {
+        return Err("Dropped path is not a file".into());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    #[cfg(target_os = "windows")]
+    let dest = next_temp_paste_path(&ext);
+    #[cfg(not(target_os = "windows"))]
+    let dest = std::env::temp_dir().join(format!("binbox-paste.{}", ext));
+    std::fs::copy(src, &dest).map_err(|e| e.to_string())?;
+    Ok(dest.to_string_lossy().into_owned())
+}
+
 /// Chạy tập lệnh cập nhật 1-Click (Build + Update App + Push GitHub) trong cửa sổ Console riêng.
 #[tauri::command]
 pub fn app_launch_dev_update() -> Result<(), String> {

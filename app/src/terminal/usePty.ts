@@ -9,7 +9,11 @@ import { registerFileLinkProvider } from "./links";
 import { Osc133Tracker, type CommandBlock } from "./osc133";
 import { useSessions } from "../store/sessions";
 import { notifyTerminalTyping } from "../dock/dockState";
-import { readClipboardText, writeClipboardText } from "./clipboard";
+import {
+  handleTerminalFallbackImagePaste,
+  handleTerminalPasteShortcut,
+  writeClipboardText,
+} from "./clipboard";
 
 export type PtyState = "starting" | "running" | "exited" | "error";
 
@@ -92,6 +96,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
   panelKeyRef.current = opts.panelKey;
   const panelVisibleRef = useRef(opts.panelVisible !== false);
   const flushRef = useRef<() => void>(() => {});
+  const sendBytesRef = useRef<(bytes: number[]) => void>(() => {});
   const termRef = useRef<Terminal | null>(null);
   const trackerRef = useRef<Osc133Tracker | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
@@ -198,6 +203,14 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       }
     };
     flushRef.current = flush;
+
+    const sendBytes = (bytes: number[]) => {
+      if (bytes.length === 0) return;
+      notifyTerminalTyping();
+      for (let i = 0; i < bytes.length; i++) pendingIn.push(bytes[i]);
+      flush();
+    };
+    sendBytesRef.current = sendBytes;
 
     // Batch các ACK output qua compositor frame để không làm nghẽn vòng lặp IPC của WebView2,
     // đồng thời giữ việc xả ngay lập tức cho các tương tác gõ phím của người dùng.
@@ -421,12 +434,31 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
           return true;
         }
 
-        // Ctrl+V / Ctrl+Shift+V: Dán trực tiếp từ clipboard vào terminal.
-        if (e.ctrlKey && !e.altKey && isKey("v", 86)) {
-          readClipboardText().then((t) => {
-            if (t) term.paste(t);
-          }).catch(() => {});
+        // Alt+V: Ngăn WebView/menu Windows nuốt phím, gửi Escape sequence \x1bv trực tiếp xuống PTY.
+        if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && isKey("v", 86)) {
           e.preventDefault();
+          e.stopPropagation();
+          sendBytes([0x1b, 0x76]);
+          return false;
+        }
+
+        // Ctrl+Shift+Alt+V: Fallback lưu ảnh clipboard ra %TEMP% và chèn đường dẫn vào PTY.
+        if (e.ctrlKey && e.shiftKey && e.altKey && !e.metaKey && isKey("v", 86)) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleTerminalFallbackImagePaste(term);
+          return false;
+        }
+
+        // Ctrl+V / Ctrl+Shift+V: Nếu Ctrl+V và clipboard có ảnh thì gửi raw byte \x16; ngược lại dán text.
+        if (e.ctrlKey && !e.altKey && !e.metaKey && isKey("v", 86)) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleTerminalPasteShortcut({
+            term,
+            sendBytes,
+            allowImageRawByte: !e.shiftKey,
+          });
           return false;
         }
 
@@ -513,6 +545,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       if (resizeFrame !== null) cancelAnimationFrame(resizeFrame);
       if (resizeTimer) clearTimeout(resizeTimer);
       flushRef.current = () => {};
+      sendBytesRef.current = () => {};
       linkDisposable.dispose();
       oscCwd.dispose();
       if (id !== null) invoke("pty_kill", { sessionId: id }).catch(() => {});
@@ -571,5 +604,6 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     copyLastOutput,
     jumpPrev,
     jumpNext,
+    sendBytes: (bytes: number[]) => sendBytesRef.current(bytes),
   };
 }

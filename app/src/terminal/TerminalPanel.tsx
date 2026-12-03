@@ -5,7 +5,15 @@ import { useSessions } from "../store/sessions";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 import { useThemeStore } from "../theme/useTheme";
 import { ContextMenu, useContextMenu, type MenuItem } from "../ui/ContextMenu";
-import { readClipboardText, writeClipboardText } from "./clipboard";
+import {
+  formatPathForTerminal,
+  handleTerminalFallbackImagePaste,
+  handleTerminalPasteShortcut,
+  isImageFilePath,
+  readClipboardText,
+  saveDroppedImageTemp,
+  writeClipboardText,
+} from "./clipboard";
 import type { ITheme } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 
@@ -30,7 +38,7 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
   const fontSize = useThemeStore((s) => s.opts.terminalFontSize);
   const cursorStyle = useThemeStore((s) => s.opts.terminalCursorStyle);
 
-  const { state, error, blocks, running, cwd: liveCwd, copyLastOutput, jumpPrev, jumpNext, term } = usePty(
+  const { state, error, blocks, running, cwd: liveCwd, copyLastOutput, jumpPrev, jumpNext, term, sendBytes } = usePty(
     host,
     { shell, cwd, theme, panelKey, panelVisible: visible, scrollback, fontSize, cursorStyle },
   );
@@ -97,12 +105,10 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
           label: "Paste",
           shortcut: "Ctrl+V",
           onClick: () => {
-            readClipboardText().then((text) => {
-              if (text && t) {
-                t.paste(text);
-                t.focus();
-              }
-            }).catch(() => {});
+            if (t) {
+              handleTerminalPasteShortcut({ term: t, sendBytes, allowImageRawByte: true });
+              t.focus();
+            }
           },
         },
         {
@@ -176,20 +182,59 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
     const el = host.current;
     if (!el) return;
     const handleDomPaste = (e: ClipboardEvent) => {
-      if (e.defaultPrevented) return;
+      if (e.defaultPrevented || !term.current) return;
+      const activeTerm = term.current;
       const text = e.clipboardData?.getData("text");
-      if (text && term.current) {
+      if (text) {
         e.preventDefault();
-        term.current.paste(text);
-      } else {
-        readClipboardText().then((t) => {
-          if (t && term.current) term.current.paste(t);
-        });
+        activeTerm.paste(text);
+        return;
       }
+      e.preventDefault();
+      handleTerminalPasteShortcut({
+        term: activeTerm,
+        sendBytes,
+        allowImageRawByte: true,
+      });
     };
     el.addEventListener("paste", handleDomPaste);
     return () => el.removeEventListener("paste", handleDomPaste);
-  }, [term]);
+  }, [term, sendBytes]);
+
+  // Nhận file kéo-thả vào khung terminal (từ Tauri onDragDropEvent ở App.tsx)
+  useEffect(() => {
+    const onDropFiles = (e: Event) => {
+      const custom = e as CustomEvent<{ panelKey?: string; paths?: string[] }>;
+      if (!custom.detail?.paths?.length) return;
+      if (panelKey && custom.detail.panelKey !== panelKey) return;
+      const activeTerm = term.current;
+      if (!activeTerm) return;
+
+      Promise.all(
+        custom.detail.paths.map(async (p) => {
+          if (isImageFilePath(p)) {
+            try {
+              const tempPath = await saveDroppedImageTemp(p);
+              return formatPathForTerminal(tempPath);
+            } catch {
+              return formatPathForTerminal(p);
+            }
+          }
+          return formatPathForTerminal(p);
+        }),
+      )
+        .then((formatted) => {
+          const payload = formatted.filter(Boolean).join(" ");
+          if (payload) {
+            activeTerm.paste(payload);
+            activeTerm.focus();
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("binbox:terminal-drop-files", onDropFiles);
+    return () => window.removeEventListener("binbox:terminal-drop-files", onDropFiles);
+  }, [panelKey, term]);
 
   // Fallback bắt phím tắt cấp cửa sổ khi terminal panel đang được focus nhưng xterm-helper-textarea bị trượt focus
   useEffect(() => {
@@ -224,16 +269,38 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
         );
       };
 
-      // Ctrl+V / Ctrl+Shift+V
-      if (e.ctrlKey && !e.altKey && isKey("v", 86)) {
+      // Alt+V: Gửi Escape sequence \x1bv trực tiếp xuống PTY
+      if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && isKey("v", 86)) {
         e.preventDefault();
         e.stopPropagation();
-        readClipboardText().then((text) => {
-          if (text && term.current) {
-            term.current.paste(text);
-            term.current.focus();
-          }
-        });
+        sendBytes([0x1b, 0x76]);
+        term.current?.focus();
+        return;
+      }
+
+      // Ctrl+Shift+Alt+V: Fallback lưu ảnh clipboard ra %TEMP% và chèn đường dẫn vào PTY
+      if (e.ctrlKey && e.shiftKey && e.altKey && !e.metaKey && isKey("v", 86)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (term.current) {
+          handleTerminalFallbackImagePaste(term.current);
+          term.current.focus();
+        }
+        return;
+      }
+
+      // Ctrl+V / Ctrl+Shift+V
+      if (e.ctrlKey && !e.altKey && !e.metaKey && isKey("v", 86)) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (term.current) {
+          handleTerminalPasteShortcut({
+            term: term.current,
+            sendBytes,
+            allowImageRawByte: !e.shiftKey,
+          });
+          term.current.focus();
+        }
         return;
       }
 
@@ -287,7 +354,7 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [panelKey, term]);
+  }, [panelKey, term, sendBytes]);
 
   const actions: HeadAction[] =
     blocks.length > 0
@@ -323,6 +390,7 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
   return (
     <div
       className="panel terminal-panel"
+      data-panel-key={panelKey}
       onMouseDown={focusTerminal}
       onClick={focusTerminal}
     >
