@@ -19,7 +19,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -32,9 +32,13 @@ jobs:
         working-directory: app
         run: npm run check
 
+      - name: Build frontend
+        working-directory: app
+        run: npm run build
+
       - name: Build Tauri application
         working-directory: app
-        run: npx tauri build
+        run: npx tauri build --ci
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
