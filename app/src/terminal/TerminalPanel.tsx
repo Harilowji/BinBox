@@ -7,6 +7,7 @@ import { useThemeStore } from "../theme/useTheme";
 import { ContextMenu, useContextMenu, type MenuItem } from "../ui/ContextMenu";
 import {
   formatPathForTerminal,
+  handleTerminalAgyImagePaste,
   handleTerminalFallbackImagePaste,
   handleTerminalPasteShortcut,
   isImageFilePath,
@@ -107,6 +108,28 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
           onClick: () => {
             if (t) {
               handleTerminalPasteShortcut({ term: t, sendBytes, allowImageRawByte: true });
+              t.focus();
+            }
+          },
+        },
+        {
+          id: "paste-agy-image",
+          label: "Paste Image (agy [#image])",
+          shortcut: "Alt+V",
+          onClick: () => {
+            if (t) {
+              handleTerminalAgyImagePaste({ term: t, sendBytes, fallbackToEscV: false });
+              t.focus();
+            }
+          },
+        },
+        {
+          id: "paste-image-path",
+          label: "Paste Image Path",
+          shortcut: "Ctrl+Shift+Alt+V",
+          onClick: () => {
+            if (t) {
+              handleTerminalFallbackImagePaste(t);
               t.focus();
             }
           },
@@ -269,12 +292,20 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
         );
       };
 
-      // Alt+V: Gửi Escape sequence \x1bv trực tiếp xuống PTY
+      // Alt+V: Hỗ trợ dán ảnh chuẩn agy (`[#image-N] `) hoặc gửi Escape sequence \x1bv nếu không có ảnh
       if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && isKey("v", 86)) {
         e.preventDefault();
         e.stopPropagation();
-        sendBytes([0x1b, 0x76]);
-        term.current?.focus();
+        if (term.current) {
+          handleTerminalAgyImagePaste({
+            term: term.current,
+            sendBytes,
+            fallbackToEscV: true,
+          });
+          term.current.focus();
+        } else {
+          sendBytes([0x1b, 0x76]);
+        }
         return;
       }
 

@@ -36,7 +36,7 @@ export function HeroGlassDashboard({
 }: Props) {
   const [now, setNow] = useState<Date>(new Date());
   const [recentProjects, setRecentProjects] = useState<string[]>([]);
-  const [appVersion, setAppVersion] = useState<string>("0.2.5");
+  const [appVersion, setAppVersion] = useState<string>("0.2.6");
 
   useEffect(() => {
     setRecentProjects(getRecentProjects());

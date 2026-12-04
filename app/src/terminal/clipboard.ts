@@ -65,6 +65,19 @@ export async function saveClipboardImageTemp(): Promise<string> {
   return invoke<string>("app_clipboard_save_image_temp");
 }
 
+/**
+ * Lưu ảnh từ Windows Clipboard theo chuẩn `agy-clipboard-paster`:
+ * `%USERPROFILE%\clipboard_temp_<N>.jpg` và trả về slot `N` (hoặc `null` nếu không có ảnh).
+ */
+export async function saveClipboardAgyImage(): Promise<number | null> {
+  try {
+    const slot = await invoke<number | null>("app_clipboard_save_agy_image");
+    return typeof slot === "number" && slot > 0 ? slot : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Sao chép file ảnh kéo-thả vào `%TEMP%\binbox-paste-<timestamp>.<ext>`. */
 export async function saveDroppedImageTemp(path: string): Promise<string> {
   return invoke<string>("app_save_dropped_image_temp", { path });
@@ -122,4 +135,28 @@ export function handleTerminalFallbackImagePaste(term: Terminal): void {
       if (filePath) term.paste(formatPathForTerminal(filePath));
     })
     .catch(() => {});
+}
+
+/**
+ * Dán ảnh theo chuẩn `agy-clipboard-paster` (`Alt+V`):
+ * - Nếu clipboard có ảnh (hoặc file ảnh): lưu `%USERPROFILE%\clipboard_temp_<N>.jpg` và dán `[#image-N] `.
+ * - Nếu không có ảnh và `fallbackToEscV = true`: gửi Escape sequence `\x1bv` xuống PTY.
+ */
+export function handleTerminalAgyImagePaste(opts: {
+  term: Terminal;
+  sendBytes: (bytes: number[]) => void;
+  fallbackToEscV: boolean;
+}): void {
+  const { term, sendBytes, fallbackToEscV } = opts;
+  saveClipboardAgyImage()
+    .then((slot) => {
+      if (slot !== null) {
+        term.paste(`[#image-${slot}] `);
+      } else if (fallbackToEscV) {
+        sendBytes([0x1b, 0x76]);
+      }
+    })
+    .catch(() => {
+      if (fallbackToEscV) sendBytes([0x1b, 0x76]);
+    });
 }

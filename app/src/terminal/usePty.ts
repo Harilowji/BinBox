@@ -10,6 +10,7 @@ import { Osc133Tracker, type CommandBlock } from "./osc133";
 import { useSessions } from "../store/sessions";
 import { notifyTerminalTyping } from "../dock/dockState";
 import {
+  handleTerminalAgyImagePaste,
   handleTerminalFallbackImagePaste,
   handleTerminalPasteShortcut,
   writeClipboardText,
@@ -434,11 +435,11 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
           return true;
         }
 
-        // Alt+V: Ngăn WebView/menu Windows nuốt phím, gửi Escape sequence \x1bv trực tiếp xuống PTY.
+        // Alt+V: Nếu clipboard có ảnh -> lưu chuẩn agy (`clipboard_temp_N.jpg`) và dán `[#image-N] `; ngược lại gửi `\x1bv`.
         if (e.altKey && !e.ctrlKey && !e.shiftKey && !e.metaKey && isKey("v", 86)) {
           e.preventDefault();
           e.stopPropagation();
-          sendBytes([0x1b, 0x76]);
+          handleTerminalAgyImagePaste({ term, sendBytes, fallbackToEscV: true });
           return false;
         }
 

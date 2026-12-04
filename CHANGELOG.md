@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-04
+
+> Native "Restart to update" workflow and `agy-clipboard-paster` (`Alt+V` -> `[#image-N] `) terminal image paste support.
+
+### Added
+- **Restart to Update Button**: Added shared `useAppUpdater` store with automatic GitHub Release fallback, a **"Restart to update"** pill button in `Titlebar`, synchronized status in `SettingsModal`, and silent installer + relaunch (`app_download_and_install_update`).
+- **Native `agy` Image Paste (`Alt+V`)**: Added `app_clipboard_save_agy_image` supporting Windows Clipboard `PNG`, `CF_HDROP` image files, and `CF_BITMAP`, compressing images to `%USERPROFILE%\clipboard_temp_<N>.jpg` and inserting `[#image-N] ` into the active terminal prompt (`Alt+V` or context menu).
+
+### Fixed
+- **Release Workflow Reliability**: Replaced `tauri-action@v0` in `.github/workflows/release.yml` with explicit `npm run check`, `npx tauri build`, and `softprops/action-gh-release@v2`.
+
 ## [0.2.5] - 2026-12-03
 
 > Terminal media paste & drag-drop upgrade, dependency updates, dynamic version badge, and Win32 clipboard/temp-file safety fixes.

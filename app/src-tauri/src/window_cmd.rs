@@ -489,6 +489,305 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
     Err("Clipboard image save is only supported on Windows".into())
 }
 
+#[cfg(target_os = "windows")]
+fn is_image_ext(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+    )
+}
+
+/// Đọc ảnh từ Windows Clipboard (hỗ trợ PNG, CF_HDROP file ảnh, và CF_BITMAP/DIB).
+#[cfg(target_os = "windows")]
+fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, DeleteDC, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
+    };
+    extern "system" {
+        fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn GetClipboardData(uFormat: u32) -> *mut std::ffi::c_void;
+        fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut u16;
+        fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
+        fn GlobalSize(hMem: *mut std::ffi::c_void) -> usize;
+    }
+    const CF_BITMAP: u32 = 2;
+    const CF_HDROP: u32 = 15;
+    let cf_png = png_clipboard_format();
+
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err("Cannot open Windows clipboard".into());
+        }
+
+        // 1. Ưu tiên định dạng PNG gốc nếu clipboard có sẵn.
+        if cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0 {
+            let h = GetClipboardData(cf_png);
+            if !h.is_null() {
+                let size = GlobalSize(h);
+                let ptr = GlobalLock(h) as *const u8;
+                if !ptr.is_null() && size > 0 {
+                    let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                    let _ = GlobalUnlock(h);
+                    let _ = CloseClipboard();
+                    let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
+                    return Ok(Some(img));
+                }
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(h);
+                }
+            }
+        }
+
+        // 2. File ảnh được copy từ Windows Explorer (CF_HDROP).
+        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+            let h = GetClipboardData(CF_HDROP);
+            if !h.is_null() {
+                let size = GlobalSize(h);
+                let ptr = GlobalLock(h) as *const u8;
+                let mut first_image: Option<std::path::PathBuf> = None;
+                if !ptr.is_null() && size >= 20 {
+                    // DROPFILES struct: pFiles (u32 at 0), pt (8 bytes), fNC (i32), fWide (i32 at 16)
+                    let p_files = u32::from_le_bytes([*ptr, *ptr.add(1), *ptr.add(2), *ptr.add(3)]) as usize;
+                    let f_wide = i32::from_le_bytes([*ptr.add(16), *ptr.add(17), *ptr.add(18), *ptr.add(19)]) != 0;
+                    if p_files < size && f_wide {
+                        let wide_ptr = ptr.add(p_files) as *const u16;
+                        let max_u16 = (size - p_files) / 2;
+                        let mut idx = 0usize;
+                        while idx < max_u16 {
+                            let mut len = 0usize;
+                            while idx + len < max_u16 && *wide_ptr.add(idx + len) != 0 {
+                                len += 1;
+                            }
+                            if len == 0 {
+                                break;
+                            }
+                            let path_str = String::from_utf16_lossy(std::slice::from_raw_parts(wide_ptr.add(idx), len));
+                            let candidate = std::path::PathBuf::from(path_str);
+                            if candidate.is_file() && is_image_ext(&candidate) {
+                                first_image = Some(candidate);
+                                break;
+                            }
+                            idx += len + 1;
+                        }
+                    }
+                }
+                if !ptr.is_null() {
+                    let _ = GlobalUnlock(h);
+                }
+                if let Some(img_path) = first_image {
+                    let _ = CloseClipboard();
+                    let img = image::open(&img_path).map_err(|e| e.to_string())?;
+                    return Ok(Some(img));
+                }
+            }
+        }
+
+        // 3. Fallback sang CF_BITMAP (Windows tự chuyển CF_DIB / CF_DIBV5 sang CF_BITMAP).
+        if IsClipboardFormatAvailable(CF_BITMAP) != 0 {
+            let h = GetClipboardData(CF_BITMAP);
+            if !h.is_null() {
+                let hbmp = HBITMAP(h);
+                let mut bmp = BITMAP::default();
+                let obj_res = GetObjectW(
+                    HGDIOBJ(hbmp.0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut bmp as *mut BITMAP as *mut std::ffi::c_void),
+                );
+                if obj_res > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
+                    let width = bmp.bmWidth as u32;
+                    let height = bmp.bmHeight as u32;
+                    let mut bmi = BITMAPINFO {
+                        bmiHeader: BITMAPINFOHEADER {
+                            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                            biWidth: width as i32,
+                            biHeight: -(height as i32), // top-down
+                            biPlanes: 1,
+                            biBitCount: 32,
+                            biCompression: BI_RGB.0,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+                    let screen_dc = GetDC(None);
+                    let mem_dc = CreateCompatibleDC(Some(screen_dc));
+                    if mem_dc.is_invalid() {
+                        let _ = ReleaseDC(None, screen_dc);
+                        let _ = CloseClipboard();
+                        return Err("Failed to create compatible DC for clipboard bitmap".into());
+                    }
+                    let lines = GetDIBits(
+                        mem_dc,
+                        hbmp,
+                        0,
+                        height,
+                        Some(bgra.as_mut_ptr() as *mut std::ffi::c_void),
+                        &mut bmi,
+                        DIB_RGB_COLORS,
+                    );
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    let _ = CloseClipboard();
+
+                    if lines > 0 {
+                        let all_zero_alpha = bgra.chunks_exact(4).all(|px| px[3] == 0);
+                        for px in bgra.chunks_exact_mut(4) {
+                            px.swap(0, 2); // BGRA -> RGBA
+                            if all_zero_alpha {
+                                px[3] = 255;
+                            }
+                        }
+                        let rgba = image::RgbaImage::from_raw(width, height, bgra)
+                            .ok_or_else(|| "Invalid bitmap dimensions".to_string())?;
+                        return Ok(Some(image::DynamicImage::ImageRgba8(rgba)));
+                    }
+                    return Err("Failed to extract bitmap pixels from clipboard".into());
+                }
+            }
+        }
+
+        let _ = CloseClipboard();
+    }
+    Ok(None)
+}
+
+/// Lưu ảnh từ Windows Clipboard theo chuẩn `agy-clipboard-paster`:
+/// `%USERPROFILE%\clipboard_temp_<N>.jpg` (JPEG quality 80) và trả về số slot `N` để chèn `[#image-N] `.
+#[tauri::command]
+pub fn app_clipboard_save_agy_image() -> Result<Option<u32>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let Some(img) = read_clipboard_dynamic_image()? else {
+            return Ok(None);
+        };
+        let home = std::env::var_os("USERPROFILE")
+            .map(std::path::PathBuf::from)
+            .ok_or_else(|| "USERPROFILE environment variable not found".to_string())?;
+
+        let mut slot = 1u32;
+        while slot <= 99 {
+            let jpg_path = home.join(format!("clipboard_temp_{slot}.jpg"));
+            if !jpg_path.exists() {
+                let rgb = img.to_rgb8();
+                let mut file = std::fs::File::create(&jpg_path).map_err(|e| e.to_string())?;
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 80);
+                encoder
+                    .encode(
+                        rgb.as_raw(),
+                        rgb.width(),
+                        rgb.height(),
+                        image::ExtendedColorType::Rgb8,
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(Some(slot));
+            }
+            slot += 1;
+        }
+        return Err("Too many clipboard_temp_*.jpg files in home directory".into());
+    }
+    #[allow(unreachable_code)]
+    Ok(None)
+}
+
+/// Tải bộ cài đặt từ GitHub Release về `%TEMP%\binbox-update\`, chạy cài đặt im lặng và tự khởi động lại app.
+#[tauri::command]
+pub async fn app_download_and_install_update(
+    app: tauri::AppHandle,
+    download_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+
+        if !download_url.starts_with("https://github.com/")
+            && !download_url.starts_with("https://objects.githubusercontent.com/")
+        {
+            return Err("Invalid update download URL".into());
+        }
+
+        let safe_name: String = asset_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        if safe_name.is_empty() {
+            return Err("Invalid installer file name".into());
+        }
+
+        let update_dir = std::env::temp_dir().join("binbox-update");
+        std::fs::create_dir_all(&update_dir).map_err(|e| e.to_string())?;
+        let installer_path = update_dir.join(&safe_name);
+        let url_clone = download_url.clone();
+        let dest_clone = installer_path.clone();
+
+        tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+            let status = Command::new("curl.exe")
+                .args([
+                    "-L",
+                    "-f",
+                    "-s",
+                    "-S",
+                    "--retry",
+                    "2",
+                    "-o",
+                    &dest_clone.to_string_lossy(),
+                    &url_clone,
+                ])
+                .creation_flags(0x08000000) // CREATE_NO_WINDOW
+                .status()
+                .map_err(|e| format!("Failed to invoke curl.exe: {e}"))?;
+            if !status.success() {
+                return Err(format!("Download failed with exit code {:?}", status.code()));
+            }
+            let meta = std::fs::metadata(&dest_clone).map_err(|e| e.to_string())?;
+            if meta.len() < 500_000 {
+                return Err("Downloaded installer is unexpectedly small".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let exe_path = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| r"%LOCALAPPDATA%\BinBox Studio\BinBox Studio.exe".to_string());
+        let inst_str = installer_path.to_string_lossy().into_owned();
+        let install_cmd = if safe_name.to_ascii_lowercase().ends_with(".msi") {
+            format!(r#"msiexec /i "{inst_str}" /passive /norestart"#)
+        } else {
+            format!(r#"start /wait "" "{inst_str}" /S"#)
+        };
+
+        let script_path = update_dir.join("apply_update.cmd");
+        let script_body = format!(
+            "@echo off\r\n\
+             timeout /t 2 /nobreak >nul\r\n\
+             {install_cmd}\r\n\
+             start \"\" \"{exe_path}\"\r\n\
+             del /f /q \"{inst_str}\" >nul 2>&1\r\n"
+        );
+        std::fs::write(&script_path, script_body).map_err(|e| e.to_string())?;
+
+        Command::new("cmd")
+            .args(["/c", &script_path.to_string_lossy()])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|e| e.to_string())?;
+
+        app.exit(0);
+        return Ok(());
+    }
+    #[allow(unreachable_code)]
+    Err("Auto-update installer is only supported on Windows".into())
+}
+
 /// Sao chép file ảnh được kéo-thả vào terminal sang `%TEMP%\binbox-paste-<timestamp>.<ext>` và trả về đường dẫn.
 #[tauri::command]
 pub fn app_save_dropped_image_temp(path: String) -> Result<String, String> {

@@ -3,8 +3,7 @@ import { Icon, type IconName } from "../ui/Icon";
 import { useThemeStore, refreshSeed } from "../theme/useTheme";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { check as checkForUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { relaunch } from "@tauri-apps/plugin-process";
+import { useAppUpdater, type UpdateState } from "../update/useAppUpdater";
 import { useBackgroundStore, type WeWallpaperInfo } from "../store/settings";
 import {
   COLOR_PRESETS,
@@ -54,8 +53,6 @@ const KEYS: { keys: string[]; what: string }[] = [
 
 type Page = "display" | "colors" | "terminal" | "workspace" | "shortcuts";
 
-type UpdateState = "idle" | "checking" | "none" | "available" | "downloading" | "installed" | "error";
-
 const PAGES: { id: Page; label: string; blurb: string; icon: IconName }[] = [
   { id: "display", label: "Display & Wallpaper", blurb: "Surface, Wallpaper Engine, overlay dim and blur.", icon: "wallpaper" },
   { id: "colors", label: "Colors & Presets", blurb: "Curated presets, Material You palette, contrast.", icon: "palette" },
@@ -86,9 +83,11 @@ export function SettingsModal({ onClose }: Props) {
   const [page, setPage] = useState<Page>("display");
   const [logoMissing, setLogoMissing] = useState(false);
   const [appVersion, setAppVersion] = useState("");
-  const [updateState, setUpdateState] = useState<UpdateState>("idle");
-  const [updateInfo, setUpdateInfo] = useState<Update | null>(null);
-  const [updateError, setUpdateError] = useState("");
+  const updateState = useAppUpdater((s) => s.state);
+  const latestVersion = useAppUpdater((s) => s.latestVersion);
+  const updateError = useAppUpdater((s) => s.error);
+  const checkForUpdates = useAppUpdater((s) => s.checkForUpdates);
+  const restartToUpdate = useAppUpdater((s) => s.restartToUpdate);
   const [closing, setClosing] = useState(false);
   const closingRef = useRef(false);
   const closeTimer = useRef<number | null>(null);
@@ -165,32 +164,12 @@ export function SettingsModal({ onClose }: Props) {
     return () => window.removeEventListener("keydown", onKey, { capture: true });
   }, [requestClose]);
 
-  const handleCheckForUpdate = async () => {
-    if (updateState === "checking" || updateState === "downloading") return;
-    setUpdateState("checking");
-    setUpdateError("");
-    try {
-      const result = await checkForUpdate();
-      setUpdateInfo(result);
-      setUpdateState(result ? "available" : "none");
-    } catch (error) {
-      setUpdateError(String(error));
-      setUpdateState("error");
-    }
+  const handleCheckForUpdate = () => {
+    void checkForUpdates(false);
   };
 
-  const handleInstallUpdate = async () => {
-    if (!updateInfo || updateState === "downloading") return;
-    setUpdateState("downloading");
-    setUpdateError("");
-    try {
-      await updateInfo.downloadAndInstall();
-      setUpdateState("installed");
-      await relaunch();
-    } catch (error) {
-      setUpdateError(String(error));
-      setUpdateState("error");
-    }
+  const handleInstallUpdate = () => {
+    void restartToUpdate();
   };
 
   const active = PAGES.find((p) => p.id === page) ?? PAGES[0];
@@ -724,14 +703,14 @@ export function SettingsModal({ onClose }: Props) {
                   <ActionRow
                     icon={<Icon name="download" size={22} />}
                     label={`BinBox Studio ${appVersion || "..."}`}
-                    note={updateNote(updateState, updateInfo, updateError)}
+                    note={updateNote(updateState, latestVersion, updateError)}
                     action={
                       updateState === "checking"
                         ? "Checking..."
                         : updateState === "downloading"
-                          ? "Installing..."
+                          ? "Updating..."
                           : updateState === "available"
-                            ? "Install & Restart"
+                            ? "Restart to update"
                             : "Check for updates"
                     }
                     onClick={updateState === "available" ? handleInstallUpdate : handleCheckForUpdate}
@@ -889,16 +868,16 @@ function fileName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
 }
 
-function updateNote(state: UpdateState, info: Update | null, error: string): string {
+function updateNote(state: UpdateState, latestVersion: string, error: string): string {
   switch (state) {
     case "checking":
       return "Checking for updates…";
     case "none":
       return "You're on the latest version.";
     case "available":
-      return info ? `Version ${info.version} is available.` : "A new version is available.";
+      return latestVersion ? `Version ${latestVersion} is available.` : "A new version is available.";
     case "downloading":
-      return "Installing — BinBox Studio will restart.";
+      return "Downloading & installing — BinBox Studio will restart.";
     case "installed":
       return "Installed. Restarting…";
     case "error":

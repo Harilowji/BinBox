@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Icon, type IconName } from "../ui/Icon";
 import { shellFloatRef } from "../web/surfaceVisibility";
+import { scheduleInitialUpdateCheck, useAppUpdater } from "../update/useAppUpdater";
 
 export type WorkspaceTab = {
   id: string;
@@ -72,6 +73,13 @@ export function Titlebar({
     }
   }, []);
   const [time, setTime] = useState<string>("");
+  const updateState = useAppUpdater((s) => s.state);
+  const latestVersion = useAppUpdater((s) => s.latestVersion);
+  const restartToUpdate = useAppUpdater((s) => s.restartToUpdate);
+
+  useEffect(() => {
+    scheduleInitialUpdateCheck();
+  }, []);
 
   useEffect(() => {
     let timer = 0;
@@ -264,6 +272,30 @@ export function Titlebar({
         </div>
 
         <div className="titlebar-right" data-tauri-drag-region>
+          {(updateState === "available" || updateState === "downloading") && (
+            <button
+              type="button"
+              className="update-pill"
+              onClick={() => {
+                restartToUpdate().catch(() => {});
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+              disabled={updateState === "downloading"}
+              title={
+                updateState === "downloading"
+                  ? "Downloading update and restarting..."
+                  : `Restart to update to BinBox Studio v${latestVersion}`
+              }
+            >
+              <Icon name={updateState === "downloading" ? "refresh" : "download"} size={14} />
+              <span>
+                {updateState === "downloading"
+                  ? "Updating..."
+                  : `Restart to update${latestVersion ? ` v${latestVersion}` : ""}`}
+              </span>
+            </button>
+          )}
+
           <div className="clock-pill" data-tauri-drag-region>
             <span data-tauri-drag-region>{time || "00:00"}</span>
           </div>
