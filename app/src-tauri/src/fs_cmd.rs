@@ -272,3 +272,65 @@ pub fn fs_list_drives() -> Vec<DriveInfo> {
 
     drives
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("binbox_fs_test_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clean_strips_extended_prefix() {
+        assert_eq!(clean(Path::new(r"\\?\C:\Users\Shadow")), r"C:\Users\Shadow");
+        assert_eq!(clean(Path::new(r"C:\Users\Shadow")), r"C:\Users\Shadow");
+    }
+
+    #[test]
+    fn write_read_stat_and_resolve_roundtrip() {
+        let dir = temp_test_dir("roundtrip");
+        let file = dir.join("nested").join("hello.txt");
+        fs_write_text(file.to_string_lossy().to_string(), "hello binbox".to_string()).unwrap();
+
+        let text = fs_read_text(file.to_string_lossy().to_string()).unwrap();
+        assert_eq!(text, "hello binbox");
+
+        let stat = fs_stat(file.to_string_lossy().to_string()).unwrap();
+        assert!(stat.is_file);
+        assert_eq!(stat.size_bytes, 12);
+
+        let resolved = fs_resolve_path(
+            Some(dir.to_string_lossy().to_string()),
+            "'nested/hello.txt'".to_string(),
+        )
+        .unwrap();
+        assert!(resolved.ends_with("hello.txt"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_dir_sorts_dirs_first_and_hides_dotfiles() {
+        let dir = temp_test_dir("listdir");
+        fs::create_dir_all(dir.join("zebra_dir")).unwrap();
+        fs::create_dir_all(dir.join(".hidden_dir")).unwrap();
+        fs::write(dir.join("alpha.txt"), b"a").unwrap();
+        fs::write(dir.join(".env"), b"SECRET=1").unwrap();
+
+        let listing = fs_list_dir(Some(dir.to_string_lossy().to_string())).unwrap();
+        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["zebra_dir", "alpha.txt"]);
+        assert!(listing.entries[0].is_dir);
+        assert!(!listing.entries[1].is_dir);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

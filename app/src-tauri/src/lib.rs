@@ -1,11 +1,11 @@
 mod audio;
 mod browser;
-mod fs_cmd;
+pub mod fs_cmd;
 mod pty;
 mod storage;
 mod system;
 mod wallpaper;
-mod wallpaper_engine;
+pub mod wallpaper_engine;
 mod watcher;
 mod window_cmd;
 

@@ -74,12 +74,28 @@ const QUICK_ACTIONS = [
 
 export function AiPanel({ panelKey }: { panelKey: string }) {
   const [config, setConfig] = useState<AiConfig>(() => {
+    let apiKey = "";
+    try {
+      apiKey = sessionStorage.getItem("binbox:ai-api-key") || "";
+    } catch {}
     try {
       const saved = localStorage.getItem("binbox:ai-config");
-      return saved ? JSON.parse(saved) : DEFAULT_CONFIG;
-    } catch {
-      return DEFAULT_CONFIG;
-    }
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (!apiKey && typeof parsed.apiKey === "string" && parsed.apiKey) {
+          apiKey = parsed.apiKey;
+          try {
+            sessionStorage.setItem("binbox:ai-api-key", apiKey);
+          } catch {}
+        }
+        return {
+          endpoint: typeof parsed.endpoint === "string" ? parsed.endpoint : DEFAULT_CONFIG.endpoint,
+          model: typeof parsed.model === "string" ? parsed.model : DEFAULT_CONFIG.model,
+          apiKey,
+        };
+      }
+    } catch {}
+    return { ...DEFAULT_CONFIG, apiKey };
   });
 
   const [showConfig, setShowConfig] = useState(false);
@@ -108,7 +124,17 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem("binbox:ai-config", JSON.stringify(config));
+      localStorage.setItem(
+        "binbox:ai-config",
+        JSON.stringify({ endpoint: config.endpoint, model: config.model }),
+      );
+    } catch {}
+    try {
+      if (config.apiKey) {
+        sessionStorage.setItem("binbox:ai-api-key", config.apiKey);
+      } else {
+        sessionStorage.removeItem("binbox:ai-api-key");
+      }
     } catch {}
   }, [config]);
 

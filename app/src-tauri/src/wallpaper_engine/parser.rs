@@ -566,3 +566,78 @@ fn parse_project_json_target(
         thumbnail_path: thumb,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_we_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("binbox_we_test_{name}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn extract_wallpaper_skips_question_keys_and_picks_selected() {
+        let json = serde_json::json!({
+            "?config": { "general": {} },
+            "Shadow": {
+                "general": {
+                    "wallpaperconfig": {
+                        "selectedwallpapers": {
+                            "Monitor1": {
+                                "file": "D:/Wallpapers/demo/project.json"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            extract_wallpaper_file_from_json(&json).as_deref(),
+            Some("D:/Wallpapers/demo/project.json")
+        );
+    }
+
+    #[test]
+    fn read_title_and_companion_thumbnail_work() {
+        let dir = temp_we_dir("thumb");
+        let custom_thumb = dir.join("custom_preview.png");
+        fs::write(&custom_thumb, b"png").unwrap();
+        fs::write(
+            dir.join("project.json"),
+            r#"{"title":"Neon Horizon","preview":"custom_preview.png"}"#,
+        )
+        .unwrap();
+
+        assert_eq!(read_project_title(&dir).as_deref(), Some("Neon Horizon"));
+        let thumb = find_companion_thumbnail(&dir).unwrap();
+        assert!(thumb.ends_with("custom_preview.png"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_project_json_falls_back_to_scene_with_thumbnail() {
+        let dir = temp_we_dir("scene");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(dir.join("preview.jpg"), b"jpg").unwrap();
+        let proj = dir.join("project.json");
+        fs::write(&proj, r#"{"title":"Scene Demo","file":"scene.pkg"}"#).unwrap();
+
+        let info = parse_project_json_target(&proj, &cache).unwrap();
+        assert_eq!(info.title.as_deref(), Some("Scene Demo"));
+        assert_eq!(info.wallpaper_type, "scene");
+        assert!(!info.is_video);
+        assert!(info.thumbnail_path.as_deref().unwrap_or("").ends_with("preview.jpg"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

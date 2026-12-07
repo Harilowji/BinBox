@@ -27,4 +27,4 @@ assert.match(pkg.version, /^\d+\.\d+\.\d+(?:-\d+)?$/, "Windows MSI prerelease su
 assert.match(changelog, new RegExp(`^## \\[${releaseVersion.replaceAll(".", "\\.")}\\] - \\d{4}-\\d{2}-\\d{2}$`, "m"));
 assert.match(changelog, /^## \[0\.0\.1\] - 2026-08-24$/m, "The first public beta must remain documented");
 
-console.log(`PASS: release metadata ${pkg.version} maps to Tethys ${releaseVersion}.`);
+console.log(`PASS: release metadata ${pkg.version} maps to BinBox Studio ${releaseVersion}.`);

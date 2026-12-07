@@ -32,6 +32,10 @@ jobs:
         working-directory: app
         run: npm run check
 
+      - name: Run Rust integration tests
+        working-directory: app/src-tauri
+        run: cargo test --test core_tests
+
       - name: Build frontend
         working-directory: app
         run: npm run build
