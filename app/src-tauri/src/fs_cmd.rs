@@ -1,9 +1,108 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_READ_BYTES: u64 = 5 * 1024 * 1024; // 5 MB
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https", "mailto"];
+const BLOCKED_WINDOWS_EXTENSIONS: &[&str] = &[
+    "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "js", "lnk", "scr", "hta",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalTarget {
+    Url(String),
+    LocalPath(String),
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return false;
+    }
+    if bytes.len() == 2 {
+        return true;
+    }
+    if bytes.len() >= 4 && bytes[2] == b'/' && bytes[3] == b'/' {
+        return false;
+    }
+    bytes[2] == b'\\' || bytes[2] == b'/'
+}
+
+fn is_unc_path(s: &str) -> bool {
+    if s.starts_with(r"\\") || s.starts_with("//") {
+        return true;
+    }
+    let upper = s.to_ascii_uppercase();
+    upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\??\UNC\")
+}
+
+fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty path or URL".to_string());
+    }
+
+    if is_unc_path(trimmed) {
+        return Err(format!("Blocked UNC path: {trimmed}"));
+    }
+
+    if !is_windows_drive_path(trimmed) {
+        if let Ok(url) = tauri::Url::parse(trimmed) {
+            let scheme = url.scheme().to_ascii_lowercase();
+            if ALLOWED_URL_SCHEMES.contains(&scheme.as_str()) {
+                return Ok(ExternalTarget::Url(url.to_string()));
+            }
+            return Err(format!("Blocked URL scheme: {scheme}"));
+        }
+    }
+
+    let normalized = trimmed.trim_end_matches('.');
+    if let Some(ext) = Path::new(normalized)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
+        if BLOCKED_WINDOWS_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(format!("Blocked executable file extension: .{ext}"));
+        }
+    }
+
+    Ok(ExternalTarget::LocalPath(trimmed.to_string()))
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileStat {
@@ -15,30 +114,67 @@ pub struct FileStat {
 #[tauri::command]
 pub fn fs_read_text(path: String) -> Result<String, String> {
     let p = Path::new(&path);
-    if !p.exists() {
-        return Err(format!("File does not exist: {path}"));
-    }
+    let file = fs::File::open(p).map_err(|e| format!("Could not open file '{path}': {e}"))?;
 
-    let meta = fs::metadata(p).map_err(|e| e.to_string())?;
-    if meta.len() > MAX_READ_BYTES {
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("Could not read file: {e}"))?;
+
+    if buf.len() as u64 > MAX_READ_BYTES {
         return Err(format!(
-            "File is too large to preview directly ({} MB > 5 MB)",
-            meta.len() / (1024 * 1024)
+            "File is too large to preview directly (> {} MB)",
+            MAX_READ_BYTES / (1024 * 1024)
         ));
     }
 
-    fs::read_to_string(p).map_err(|e| format!("Could not read UTF-8 content: {e}"))
+    String::from_utf8(buf).map_err(|e| format!("Could not read UTF-8 content: {e}"))
 }
 
 #[tauri::command]
 pub fn fs_write_text(path: String, content: String) -> Result<(), String> {
     let p = Path::new(&path);
-    if let Some(parent) = p.parent() {
-        if !parent.exists() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let parent_dir = match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            if !parent.exists() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            parent.to_path_buf()
         }
+        _ => PathBuf::from("."),
+    };
+
+    let file_name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("binbox_file");
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent_dir.join(format!(
+        ".{file_name}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut tmp_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        tmp_file.write_all(content.as_bytes())?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        replace_file_atomic(&tmp_path, p)
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("Could not write file: {e}"));
     }
-    fs::write(p, content).map_err(|e| format!("Could not write file: {e}"))
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -62,16 +198,15 @@ pub fn fs_stat(path: String) -> Result<FileStat, String> {
 #[tauri::command]
 pub fn fs_open_external(app: tauri::AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
-    // URL không phải file. `open_path("https://…")` có thể bị Windows hiểu là một đường
-    // dẫn hỏng nên nút "mở bằng trình duyệt" trông như không làm gì.
-    if path.starts_with("https://") || path.starts_with("http://") {
-        app.opener()
-            .open_url(path, None::<&str>)
-            .map_err(|e| e.to_string())
-    } else {
-        app.opener()
-            .open_path(path, None::<&str>)
-            .map_err(|e| e.to_string())
+    match validate_external_target(&path)? {
+        ExternalTarget::Url(url) => app
+            .opener()
+            .open_url(url, None::<&str>)
+            .map_err(|e| e.to_string()),
+        ExternalTarget::LocalPath(local_path) => app
+            .opener()
+            .open_path(local_path, None::<&str>)
+            .map_err(|e| e.to_string()),
     }
 }
 
@@ -138,23 +273,29 @@ fn clean(p: &Path) -> String {
 /// Thư mục xếp trước file, mỗi nhóm sắp theo tên không phân biệt hoa thường — đúng thứ tự
 /// mà file manager nào cũng dùng, để mắt không phải tự sắp lại.
 #[tauri::command]
-pub fn fs_list_dir(path: Option<String>) -> Result<DirListing, String> {
+pub fn fs_list_dir(
+    path: Option<String>,
+    show_hidden: Option<bool>,
+) -> Result<DirListing, String> {
     let dir = match path {
         Some(p) if !p.trim().is_empty() => PathBuf::from(p),
         _ => std::env::current_dir().map_err(|e| e.to_string())?,
     };
 
-    let dir = dir.canonicalize().unwrap_or(dir);
+    let dir = dir
+        .canonicalize()
+        .map_err(|e| format!("Could not access directory '{}': {e}", dir.display()))?;
     if !dir.is_dir() {
         return Err(format!("Not a directory: {}", clean(&dir)));
     }
 
+    let include_hidden = show_hidden.unwrap_or(false);
     let mut entries: Vec<DirEntryInfo> = Vec::new();
     for item in fs::read_dir(&dir).map_err(|e| e.to_string())? {
         let Ok(item) = item else { continue };
         let name = item.file_name().to_string_lossy().to_string();
-        // Ẩn file dot: thư mục dự án nào cũng đầy .git/.vscode, hiện hết thì danh sách vô dụng.
-        if name.starts_with('.') {
+        // Ẩn file dot theo mặc định: thư mục dự án nào cũng đầy .git/.vscode.
+        if !include_hidden && name.starts_with('.') {
             continue;
         }
         let meta = match item.metadata() {
@@ -318,19 +459,154 @@ mod tests {
     }
 
     #[test]
-    fn list_dir_sorts_dirs_first_and_hides_dotfiles() {
+    fn list_dir_sorts_dirs_first_and_respects_show_hidden() {
         let dir = temp_test_dir("listdir");
         fs::create_dir_all(dir.join("zebra_dir")).unwrap();
         fs::create_dir_all(dir.join(".hidden_dir")).unwrap();
         fs::write(dir.join("alpha.txt"), b"a").unwrap();
         fs::write(dir.join(".env"), b"SECRET=1").unwrap();
 
-        let listing = fs_list_dir(Some(dir.to_string_lossy().to_string())).unwrap();
-        let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(names, vec!["zebra_dir", "alpha.txt"]);
-        assert!(listing.entries[0].is_dir);
-        assert!(!listing.entries[1].is_dir);
+        let listing_default = fs_list_dir(Some(dir.to_string_lossy().to_string()), None).unwrap();
+        let names_default: Vec<&str> = listing_default
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names_default, vec!["zebra_dir", "alpha.txt"]);
+        assert!(listing_default.entries[0].is_dir);
+        assert!(!listing_default.entries[1].is_dir);
+
+        let listing_false =
+            fs_list_dir(Some(dir.to_string_lossy().to_string()), Some(false)).unwrap();
+        let names_false: Vec<&str> = listing_false
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names_false, vec!["zebra_dir", "alpha.txt"]);
+
+        let listing_true =
+            fs_list_dir(Some(dir.to_string_lossy().to_string()), Some(true)).unwrap();
+        let names_true: Vec<&str> = listing_true
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(
+            names_true,
+            vec![".hidden_dir", "zebra_dir", ".env", "alpha.txt"]
+        );
+
+        let missing = fs_list_dir(
+            Some(dir.join("nonexistent_subdir").to_string_lossy().to_string()),
+            None,
+        );
+        assert!(missing.is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_overwrites_existing_file_cleanly() {
+        let dir = temp_test_dir("atomic_overwrite");
+        let file = dir.join("config.txt");
+
+        fs_write_text(file.to_string_lossy().to_string(), "v1".to_string()).unwrap();
+        assert_eq!(fs_read_text(file.to_string_lossy().to_string()).unwrap(), "v1");
+
+        fs_write_text(file.to_string_lossy().to_string(), "v2-updated".to_string()).unwrap();
+        assert_eq!(
+            fs_read_text(file.to_string_lossy().to_string()).unwrap(),
+            "v2-updated"
+        );
+
+        // No leftover temp files in directory
+        let remaining: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(remaining, vec!["config.txt"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_text_rejects_oversized_file() {
+        let dir = temp_test_dir("oversized");
+        let file = dir.join("big.txt");
+        let oversized = vec![b'a'; (MAX_READ_BYTES as usize) + 1];
+        fs::write(&file, oversized).unwrap();
+
+        let res = fs_read_text(file.to_string_lossy().to_string());
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("too large"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_external_target_allows_safe_urls_and_local_files() {
+        assert_eq!(
+            validate_external_target("https://example.com/docs").unwrap(),
+            ExternalTarget::Url("https://example.com/docs".to_string())
+        );
+        assert_eq!(
+            validate_external_target("http://localhost:3000").unwrap(),
+            ExternalTarget::Url("http://localhost:3000/".to_string())
+        );
+        assert_eq!(
+            validate_external_target("mailto:dev@example.com").unwrap(),
+            ExternalTarget::Url("mailto:dev@example.com".to_string())
+        );
+        assert_eq!(
+            validate_external_target(r"C:\Users\Shadow\notes.md").unwrap(),
+            ExternalTarget::LocalPath(r"C:\Users\Shadow\notes.md".to_string())
+        );
+    }
+
+    #[test]
+    fn validate_external_target_blocks_unsafe_schemes_unc_and_executables() {
+        for blocked_scheme in [
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+            "ftp://example.com/file",
+            "ms-msdt:/id",
+        ] {
+            assert!(
+                validate_external_target(blocked_scheme).is_err(),
+                "expected scheme to be blocked: {blocked_scheme}"
+            );
+        }
+
+        for unc in [
+            r"\\server\share\doc.txt",
+            "//server/share/doc.txt",
+            r"\\?\UNC\server\share\doc.txt",
+        ] {
+            assert!(
+                validate_external_target(unc).is_err(),
+                "expected UNC path to be blocked: {unc}"
+            );
+        }
+
+        for exec in [
+            r"C:\Tools\app.exe",
+            r"C:\Tools\run.BAT",
+            r"C:\Tools\script.cmd",
+            r"C:\Tools\old.com",
+            r"C:\Tools\setup.msi",
+            r"C:\Tools\deploy.ps1",
+            r"C:\Tools\macro.vbs",
+            r"C:\Tools\payload.js",
+            r"C:\Tools\shortcut.lnk",
+            r"C:\Tools\screen.scr",
+            r"C:\Tools\evil.hta",
+            r"C:\Tools\sneaky.exe.",
+        ] {
+            assert!(
+                validate_external_target(exec).is_err(),
+                "expected executable to be blocked: {exec}"
+            );
+        }
     }
 }

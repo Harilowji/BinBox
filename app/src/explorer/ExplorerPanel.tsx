@@ -15,6 +15,7 @@ import {
   Disc,
   ExternalLink,
   Eye,
+  EyeOff,
   Folder,
   FolderOpen,
   HardDrive,
@@ -92,6 +93,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   const [future, setFuture] = useState<string[]>([]);
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
+  const [showHidden, setShowHidden] = useState(false);
 
   const { ref: barRef, width } = usePanelWidth<HTMLDivElement>();
   const focused = useSessions((s) => s.focused);
@@ -101,11 +103,14 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   const { menu, openMenu, closeMenu } = useContextMenu();
 
   const load = useCallback(
-    async (target?: string): Promise<boolean> => {
+    async (target?: string, includeHidden = showHidden): Promise<boolean> => {
       setLoading(true);
       setError(null);
       try {
-        const res = await invoke<DirListing>("fs_list_dir", { path: target ?? null });
+        const res = await invoke<DirListing>("fs_list_dir", {
+          path: target ?? null,
+          showHidden: includeHidden,
+        });
         setListing(res);
         setLocationDraft(res.path);
         setFilter("");
@@ -119,7 +124,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
         setLoading(false);
       }
     },
-    [panelKey, path, updatePanel],
+    [panelKey, path, showHidden, updatePanel],
   );
 
   useEffect(() => {
@@ -377,6 +382,17 @@ export function ExplorerPanel({ panelKey, path }: Props) {
       label: "Reload",
       icon: <RotateCw size={12} />,
       onClick: () => load(cur),
+    },
+    {
+      id: "toggle-hidden",
+      label: showHidden ? "Hide hidden files" : "Show hidden files",
+      icon: showHidden ? <EyeOff size={12} /> : <Eye size={12} />,
+      active: showHidden,
+      onClick: () => {
+        const next = !showHidden;
+        setShowHidden(next);
+        void load(cur || undefined, next);
+      },
     },
     {
       id: "term-here",

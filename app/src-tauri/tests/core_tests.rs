@@ -36,9 +36,18 @@ fn fs_roundtrip_resolve_and_listing() {
 
     fs::create_dir_all(dir.join("zebra_dir")).unwrap();
     fs::write(dir.join(".hidden"), b"secret").unwrap();
-    let listing = fs_list_dir(Some(dir.to_string_lossy().to_string())).unwrap();
+    let listing = fs_list_dir(Some(dir.to_string_lossy().to_string()), None).unwrap();
     let names: Vec<&str> = listing.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["sub", "zebra_dir"]);
+
+    let listing_with_hidden =
+        fs_list_dir(Some(dir.to_string_lossy().to_string()), Some(true)).unwrap();
+    let names_with_hidden: Vec<&str> = listing_with_hidden
+        .entries
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(names_with_hidden, vec!["sub", "zebra_dir", ".hidden"]);
 
     let _ = fs::remove_dir_all(&dir);
 }
