@@ -32,6 +32,12 @@ jobs:
         working-directory: app
         run: npm run check
 
+      - name: Run Rust library unit tests
+        working-directory: app/src-tauri
+        env:
+          RUSTFLAGS: -C link-arg=/MANIFEST:EMBED -C link-arg=/MANIFESTINPUT:${{ github.workspace }}/app/src-tauri/tests/comctl6.manifest
+        run: cargo test --lib
+
       - name: Run Rust integration tests
         working-directory: app/src-tauri
         run: cargo test --test core_tests

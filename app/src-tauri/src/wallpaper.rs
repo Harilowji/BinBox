@@ -124,17 +124,62 @@ pub fn sysfetch_logo_pick(app: AppHandle) -> Result<Option<String>, String> {
     Ok(Some(target.to_string_lossy().into_owned()))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn validate_wallpaper_file(path: &Path) -> Result<u64, String> {
+    if !path.is_file() {
+        return Err(format!("returned path is not a file: {}", path.display()));
+    }
+    let size = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat wallpaper file: {e}"))?
+        .len();
+    if size <= 1024 {
+        return Err(format!("wallpaper file is too small ({size} bytes)"));
+    }
+    Ok(size)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::validate_wallpaper_file;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn validate_wallpaper_accepts_valid_temp_file_and_rejects_small_or_missing() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("binbox_wallpaper_test_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let valid_file = dir.join("valid_wallpaper.jpg");
+        fs::write(&valid_file, vec![0xFFu8; 2048]).unwrap();
+        assert_eq!(validate_wallpaper_file(&valid_file).unwrap(), 2048);
+
+        let tiny_file = dir.join("tiny_wallpaper.jpg");
+        fs::write(&tiny_file, vec![0xFFu8; 512]).unwrap();
+        let tiny_err = validate_wallpaper_file(&tiny_file).unwrap_err();
+        assert!(tiny_err.contains("too small"), "unexpected error: {tiny_err}");
+
+        let missing_file = dir.join("missing.jpg");
+        let missing_err = validate_wallpaper_file(&missing_file).unwrap_err();
+        assert!(
+            missing_err.contains("not a file"),
+            "unexpected error: {missing_err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// C3 — máy nào cũng phải có ít nhất một trong hai nguồn: registry hoặc TranscodedWallpaper.
     /// Test này fail nghĩa là app sẽ rơi vào bảng màu dự phòng, không phải màu từ ảnh nền.
     #[test]
+    #[ignore = "requires static OS wallpaper on host"]
     fn tim_duoc_anh_nen_co_that() {
         let p = super::wallpaper_path().expect("wallpaper not found");
         let path = std::path::Path::new(&p);
-        assert!(path.is_file(), "returned path is not a file: {p}");
-        let size = std::fs::metadata(path).unwrap().len();
-        assert!(size > 1024, "wallpaper file is too small ({size} bytes)");
+        let size = validate_wallpaper_file(path).unwrap();
         println!("wallpaper: {p} ({size} bytes)");
     }
 }

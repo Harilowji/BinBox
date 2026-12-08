@@ -512,6 +512,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
               placeholder="sk-..."
               onChange={(e) => setConfig({ ...config, apiKey: e.target.value })}
             />
+            <span className="ai-config-hint">Key chỉ lưu trong phiên làm việc hiện tại.</span>
           </div>
           <div className="ai-config-field">
             <label>Tên Model:</label>

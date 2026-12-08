@@ -3833,6 +3833,13 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   outline: none;
 }
 
+.ai-config-hint {
+  font-size: 11px;
+  color: var(--ui-on-surface-variant);
+  opacity: 0.85;
+  line-height: 1.35;
+}
+
 .ai-save-bar {
   padding: 8px 10px;
   background: var(--ui-surface-container-high);
