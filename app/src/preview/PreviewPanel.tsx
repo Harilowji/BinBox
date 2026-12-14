@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Code, ExternalLink, Eye, FileDiff, FileText, Image, Pencil, Save } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { safeListen } from "../utils/safeListen";
 import { ImagePreview } from "./ImagePreview";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { DiffPreview } from "./DiffPreview";
@@ -34,6 +34,18 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
+  const saveStatusTimerRef = useRef<number | null>(null);
+  const focusTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (saveStatusTimerRef.current !== null) window.clearTimeout(saveStatusTimerRef.current);
+      if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+    };
+  }, []);
 
   const ext = getExtension(path);
   const detectedType = detectType(ext, mode);
@@ -92,8 +104,8 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
     // Bắt đầu theo dõi file trên đĩa
     invoke("watch_file", { path }).catch(() => {});
 
-    // Lắng nghe sự kiện thay đổi để tự động làm mới
-    const unlistenPromise = listen<{ path: string }>("preview:file-changed", (event) => {
+    // Lắng nghe sự kiện thay đổi để tự động làm mới (race-free)
+    const disposeFileWatch = safeListen<{ path: string }>("preview:file-changed", (event) => {
       if (cancelled) return;
       const changedPath = event.payload.path.toLowerCase().replace(/\\/g, "/");
       const currentPath = path.toLowerCase().replace(/\\/g, "/");
@@ -107,7 +119,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
       cancelled = true;
       if (reloadTimer !== null) window.clearTimeout(reloadTimer);
       invoke("unwatch_file", { path }).catch(() => {});
-      unlistenPromise.then((unlisten) => unlisten()).catch(() => {});
+      disposeFileWatch();
     };
   }, [path, detectedType]);
 
@@ -122,15 +134,25 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
     setSaveStatus("saving");
     invoke("fs_write_text", { path, content: editContent })
       .then(() => {
+        if (!mountedRef.current) return;
         setContent(editContent);
         setIsDirty(false);
         setSaveStatus("saved");
-        setTimeout(() => setSaveStatus("idle"), 2500);
+        if (saveStatusTimerRef.current !== null) window.clearTimeout(saveStatusTimerRef.current);
+        saveStatusTimerRef.current = window.setTimeout(() => {
+          saveStatusTimerRef.current = null;
+          if (mountedRef.current) setSaveStatus("idle");
+        }, 2500);
       })
       .catch((err) => {
         console.error("Save error:", err);
+        if (!mountedRef.current) return;
         setSaveStatus("error");
-        setTimeout(() => setSaveStatus("idle"), 3000);
+        if (saveStatusTimerRef.current !== null) window.clearTimeout(saveStatusTimerRef.current);
+        saveStatusTimerRef.current = window.setTimeout(() => {
+          saveStatusTimerRef.current = null;
+          if (mountedRef.current) setSaveStatus("idle");
+        }, 3000);
       });
   }, [path, editContent, saveStatus]);
 
@@ -193,7 +215,11 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
             setEditContent(content);
           }
           setViewMode("edit");
-          setTimeout(() => textareaRef.current?.focus(), 50);
+          if (focusTimerRef.current !== null) window.clearTimeout(focusTimerRef.current);
+          focusTimerRef.current = window.setTimeout(() => {
+            focusTimerRef.current = null;
+            textareaRef.current?.focus();
+          }, 50);
         }
       },
     });

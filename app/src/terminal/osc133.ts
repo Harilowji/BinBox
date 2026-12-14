@@ -22,6 +22,8 @@ export class Osc133Tracker {
   private currentBlock: Partial<CommandBlock> | null = null;
   private seq = 0;
   private term: Terminal;
+  private oscDisposable: { dispose(): void } | null = null;
+  private disposed = false;
   private onBlocksChange?: (blocks: CommandBlock[]) => void;
   /** Báo lệnh đang chạy (hoặc `null` khi shell rảnh) — thanh tiêu đề dùng để hiện tên app. */
   private onRunningChange?: (cmd: string | null) => void;
@@ -43,10 +45,20 @@ export class Osc133Tracker {
 
   private register() {
     // Đăng ký OSC 133 handler với parser của xterm.js
-    this.term.parser.registerOscHandler(133, (data: string) => {
+    this.oscDisposable = this.term.parser.registerOscHandler(133, (data: string) => {
+      if (this.disposed) return true;
       this.handleOsc133(data);
       return true;
     });
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.oscDisposable?.dispose();
+    this.oscDisposable = null;
+    this.onBlocksChange = undefined;
+    this.onRunningChange = undefined;
   }
 
   public handleOsc133(data: string) {

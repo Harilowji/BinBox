@@ -52,13 +52,19 @@ export function removeLeaf(root: Node, key: string): Node | null {
 
 export function setRatio(root: Node, path: Path, r: number): Node {
   if (path.length === 0) {
-    return root.kind === "split" ? { ...root, ratio: clampRatio(r) } : root;
+    if (root.kind !== "split") return root;
+    const next = clampRatio(r);
+    if (Math.abs(next - root.ratio) < 1e-6) return root;
+    return { ...root, ratio: next };
   }
   if (root.kind !== "split") return root;
   const [head, ...rest] = path;
-  return head === "a"
-    ? { ...root, a: setRatio(root.a, rest, r) }
-    : { ...root, b: setRatio(root.b, rest, r) };
+  if (head === "a") {
+    const nextA = setRatio(root.a, rest, r);
+    return nextA === root.a ? root : { ...root, a: nextA };
+  }
+  const nextB = setRatio(root.b, rest, r);
+  return nextB === root.b ? root : { ...root, b: nextB };
 }
 
 /** Lá kế tiếp theo thứ tự duyệt, vòng lại đầu. Dùng cho phím chuyển panel. */

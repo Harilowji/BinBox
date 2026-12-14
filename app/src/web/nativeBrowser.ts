@@ -73,7 +73,54 @@ export function readNativeSurfaceLabels() {
 type Subscriber = (state: NativeBrowserState) => void;
 
 const subscribers = new Map<string, Set<Subscriber>>();
-let listening: Promise<() => void> | null = null;
+let unlistenBridge: (() => void) | null = null;
+let bridgeGeneration = 0;
+
+function ensureGlobalListener() {
+  if (unlistenBridge !== null) return;
+  const gen = ++bridgeGeneration;
+  let resolvedUnlisten: (() => void) | null = null;
+  let tornDown = false;
+
+  const detach = () => {
+    if (tornDown) return;
+    tornDown = true;
+    const fn = resolvedUnlisten;
+    resolvedUnlisten = null;
+    if (fn) {
+      try {
+        fn();
+      } catch {
+        /* ignore */
+      }
+    }
+  };
+  unlistenBridge = detach;
+
+  listen<NativeBrowserState>("browser-state", (event) => {
+    if (tornDown || gen !== bridgeGeneration) return;
+    const state = event.payload;
+    const targets = subscribers.get(state?.label ?? "");
+    if (!targets) return;
+    for (const fn of targets) fn(state);
+  })
+    .then((fn) => {
+      if (tornDown || gen !== bridgeGeneration) {
+        try {
+          fn();
+        } catch {
+          /* ignore */
+        }
+      } else {
+        resolvedUnlisten = fn;
+      }
+    })
+    .catch(() => {
+      if (unlistenBridge === detach) {
+        unlistenBridge = null;
+      }
+    });
+}
 
 /**
  * Một listener duy nhất cho mọi panel, chia theo `label`.
@@ -89,20 +136,18 @@ export function subscribeNativeState(label: string, onState: Subscriber): () => 
     subscribers.set(label, set);
   }
   set.add(onState);
-
-  if (!listening) {
-    listening = listen<NativeBrowserState>("browser-state", (event) => {
-      const state = event.payload;
-      const targets = subscribers.get(state?.label ?? "");
-      if (!targets) return;
-      for (const fn of targets) fn(state);
-    }).catch(() => () => {});
-  }
+  ensureGlobalListener();
 
   return () => {
     const current = subscribers.get(label);
     if (!current) return;
     current.delete(onState);
     if (current.size === 0) subscribers.delete(label);
+    if (subscribers.size === 0 && unlistenBridge) {
+      const detach = unlistenBridge;
+      unlistenBridge = null;
+      bridgeGeneration += 1;
+      detach();
+    }
   };
 }

@@ -17,50 +17,349 @@ const MAX_IN_FLIGHT: usize = 64;
 const ACK_TIMEOUT: Duration = Duration::from_millis(150);
 
 const READ_BUF: usize = 1 << 16;
+/// Số chunk tối đa giữa thread đọc ConPTY và thread gom/gửi IPC.
+const PIPE_QUEUE_CAP: usize = 32;
+/// Số nhịp flush liên tiếp giữ lại tail UTF-8 dang dở trước khi xả (tránh kẹt byte nhị phân lẻ).
+const MAX_STALE_UTF8_TICKS: u8 = 2;
 
-/// Cửa sổ trượt: chặn ngay tại thread đọc PTY.
-/// Chặn ở đây là **có chủ ý** — nó lan ngược qua ConPTY tới chính shell,
-/// nên tiến trình đang xả output sẽ bị ghì lại thay vì để ta nuốt không kịp.
+/// Trả về độ dài prefix lớn nhất `<= bytes.len()` không cắt ngang một ký tự UTF-8 đa byte
+/// hợp lệ đang dang dở ở cuối slice (tiếng Việt 2–3 byte, emoji/CJK 4 byte).
+///
+/// Mọi chuỗi ASCII, UTF-8 hoàn chỉnh, ANSI escape hoặc byte hỏng/nhị phân không thể trở thành
+/// UTF-8 hợp lệ dù có thêm byte sau đều được đưa vào prefix để luồng không bao giờ bị treo.
+pub fn utf8_safe_prefix_len(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    if len == 0 {
+        return 0;
+    }
+
+    let lookback = len.min(3);
+    let mut start = None;
+    for offset in 1..=lookback {
+        let idx = len - offset;
+        if (bytes[idx] & 0xC0) != 0x80 {
+            start = Some(idx);
+            break;
+        }
+    }
+
+    let Some(lead_idx) = start else {
+        return len;
+    };
+
+    let tail = &bytes[lead_idx..];
+    let first = tail[0];
+    let expected = match first {
+        0x00..=0x7F => 1,
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return len,
+    };
+
+    if tail.len() >= expected {
+        return len;
+    }
+
+    if tail.len() >= 2 {
+        let b1 = tail[1];
+        let valid_b1 = match first {
+            0xE0 => (0xA0..=0xBF).contains(&b1),
+            0xED => (0x80..=0x9F).contains(&b1),
+            0xF0 => (0x90..=0xBF).contains(&b1),
+            0xF4 => (0x80..=0x8F).contains(&b1),
+            _ => (0x80..=0xBF).contains(&b1),
+        };
+        if !valid_b1 {
+            return len;
+        }
+    }
+    if tail.len() == 3 && (tail[2] & 0xC0) != 0x80 {
+        return len;
+    }
+
+    lead_idx
+}
+
+/// Bộ đệm gom luồng byte PTY đảm bảo không bao giờ cắt ngang ranh giới ký tự UTF-8 đa byte.
+#[derive(Default)]
+pub struct Utf8StreamSplitter {
+    buf: Vec<u8>,
+}
+
+impl Utf8StreamSplitter {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { buf: Vec::with_capacity(cap) }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    /// Trích phần tiền tố an toàn biên UTF-8, giữ lại tối đa 1–3 byte UTF-8 dang dở cho chunk sau.
+    pub fn take_safe(&mut self) -> Option<Vec<u8>> {
+        let safe_len = utf8_safe_prefix_len(&self.buf);
+        if safe_len == 0 {
+            return None;
+        }
+        if safe_len == self.buf.len() {
+            let cap = self.buf.capacity().min(READ_BUF);
+            Some(std::mem::replace(&mut self.buf, Vec::with_capacity(cap)))
+        } else {
+            let remainder = self.buf.split_off(safe_len);
+            Some(std::mem::replace(&mut self.buf, remainder))
+        }
+    }
+
+    /// Xả toàn bộ byte còn sót (khi EOF hoặc byte lẻ không thuộc chuỗi UTF-8 hợp lệ).
+    pub fn flush_all(&mut self) -> Option<Vec<u8>> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.buf))
+    }
+}
+
+/// Windows Job Object gắn `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` cho từng PTY session.
+/// Khi đóng pane, thoát app hoặc kể cả app crash đột ngột, kernel Windows tự thu dọn
+/// toàn bộ cây tiến trình con (shell + node/python/AI agent con), không để sót zombie.
+#[cfg(windows)]
+pub struct ProcessJob {
+    handle: *mut std::ffi::c_void,
+}
+
+#[cfg(windows)]
+unsafe impl Send for ProcessJob {}
+#[cfg(windows)]
+unsafe impl Sync for ProcessJob {}
+
+#[cfg(windows)]
+impl ProcessJob {
+    pub fn new_kill_on_close() -> Option<Self> {
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        extern "system" {
+            fn CreateJobObjectW(
+                lp_job_attributes: *const std::ffi::c_void,
+                lp_name: *const u16,
+            ) -> *mut std::ffi::c_void;
+            fn SetInformationJobObject(
+                h_job: *mut std::ffi::c_void,
+                job_object_information_class: u32,
+                lp_job_object_information: *const std::ffi::c_void,
+                cb_job_object_information_length: u32,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        unsafe {
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return None;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                let _ = CloseHandle(handle);
+                return None;
+            }
+            Some(Self { handle })
+        }
+    }
+
+    pub fn assign_pid(&self, pid: u32) -> bool {
+        if self.handle.is_null() || pid == 0 {
+            return false;
+        }
+        extern "system" {
+            fn OpenProcess(
+                dw_desired_access: u32,
+                b_inherit_handle: i32,
+                dw_process_id: u32,
+            ) -> *mut std::ffi::c_void;
+            fn AssignProcessToJobObject(
+                h_job: *mut std::ffi::c_void,
+                h_process: *mut std::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+
+        const PROCESS_TERMINATE: u32 = 0x0001;
+        const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc_handle.is_null() {
+                return false;
+            }
+            let assigned = AssignProcessToJobObject(self.handle, proc_handle) != 0;
+            let _ = CloseHandle(proc_handle);
+            assigned
+        }
+    }
+
+    pub fn terminate(&self) {
+        if self.handle.is_null() {
+            return;
+        }
+        extern "system" {
+            fn TerminateJobObject(h_job: *mut std::ffi::c_void, u_exit_code: u32) -> i32;
+        }
+        unsafe {
+            let _ = TerminateJobObject(self.handle, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessJob {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            self.terminate();
+            extern "system" {
+                fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+            }
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub struct ProcessJob;
+
+#[cfg(not(windows))]
+impl ProcessJob {
+    pub fn new_kill_on_close() -> Option<Self> {
+        Some(Self)
+    }
+
+    pub fn assign_pid(&self, _pid: u32) -> bool {
+        true
+    }
+
+    pub fn terminate(&self) {}
+}
+
+struct FlowState {
+    in_flight: usize,
+    closed: bool,
+}
+
+/// Cửa sổ trượt backpressure: chặn luồng gửi PTY khi webview xử lý chưa kịp,
+/// và lập tức thức dậy trả `false` ngay khi session bị đóng hoặc kênh IPC ngắt.
 struct Flow {
-    n: Mutex<usize>,
+    state: Mutex<FlowState>,
     cv: Condvar,
 }
 
 impl Flow {
     fn new() -> Self {
-        Flow { n: Mutex::new(0), cv: Condvar::new() }
+        Flow {
+            state: Mutex::new(FlowState { in_flight: 0, closed: false }),
+            cv: Condvar::new(),
+        }
     }
 
-    fn acquire(&self, chunk_len: usize) {
-        // Các chunk nhỏ như phím gõ / prompt echo (< 512 bytes) không bao giờ bị nghẽn backpressure
-        if chunk_len < 512 {
-            return;
+    fn acquire(&self, chunk_len: usize) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return false;
         }
-        let mut n = self.n.lock().unwrap();
-        while *n >= MAX_IN_FLIGHT {
-            let (guard, timeout) = self.cv.wait_timeout(n, ACK_TIMEOUT).unwrap();
-            n = guard;
+        // Các chunk nhỏ như phím gõ / prompt echo (< 512 bytes) không bị nghẽn backpressure
+        if chunk_len < 512 {
+            return true;
+        }
+        while st.in_flight >= MAX_IN_FLIGHT && !st.closed {
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(st, ACK_TIMEOUT)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if st.closed {
+                return false;
+            }
             if timeout.timed_out() {
-                // Thoát nghẽn dây chuyền: nếu quá hạn ACK (do webview bận render/GC),
-                // giải tỏa một nửa hạn mức để luồng dữ liệu tiếp tục mà không khựng thêm.
-                *n = MAX_IN_FLIGHT / 2;
+                // Thoát nghẽn dây chuyền: giải tỏa một nửa hạn mức nếu webview bận GC/render
+                st.in_flight = MAX_IN_FLIGHT / 2;
                 break;
             }
         }
-        *n += 1;
+        if st.closed {
+            return false;
+        }
+        st.in_flight += 1;
+        true
     }
 
     fn release(&self, k: usize) {
-        let mut n = self.n.lock().unwrap();
-        *n = n.saturating_sub(k);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(k);
+        self.cv.notify_all();
+    }
+
+    fn close(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
         self.cv.notify_all();
     }
 }
 
 pub struct PtySession {
-    master: Box<dyn MasterPty + Send>,
-    tx_write: std::sync::mpsc::Sender<Vec<u8>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
+    tx_write: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
+    job: Arc<Mutex<Option<ProcessJob>>>,
     flow: Arc<Flow>,
     alive: Arc<AtomicBool>,
 }
@@ -363,6 +662,14 @@ impl PtySession {
             Some(c) => c,
             None => return Err(last_err.unwrap_or_else(|| anyhow!("no runnable shell found"))),
         };
+
+        // Gắn tiến trình shell vào Windows Job Object (KILL_ON_JOB_CLOSE) để dọn sạch
+        // cả cây tiến trình cháu (dev server, AI agent CLI, python/node) khi đóng pane/app.
+        let job = ProcessJob::new_kill_on_close().and_then(|j| {
+            let assigned = child.process_id().is_some_and(|pid| j.assign_pid(pid));
+            assigned.then_some(j)
+        });
+
         // Bỏ slave để reader nhận EOF khi shell thoát.
         drop(pair.slave);
 
@@ -371,7 +678,6 @@ impl PtySession {
 
         let flow = Arc::new(Flow::new());
         let alive = Arc::new(AtomicBool::new(true));
-        let buf = Arc::new(Mutex::new(Vec::<u8>::with_capacity(READ_BUF)));
 
         // ── Luồng ghi stdin bất đồng bộ (Dedicated Background Writer Thread) ───
         // Tránh deadlock và không chặn luồng UI / IPC: dữ liệu ghi từ frontend được
@@ -380,7 +686,7 @@ impl PtySession {
         let write_alive = alive.clone();
         std::thread::spawn(move || {
             while let Ok(data) = rx_write.recv() {
-                if !write_alive.load(Ordering::Relaxed) {
+                if !write_alive.load(Ordering::Acquire) {
                     break;
                 }
                 if writer.write_all(&data).is_err() || writer.flush().is_err() {
@@ -389,89 +695,141 @@ impl PtySession {
             }
         });
 
-        // ── thread đọc ───────────────────────────────────────────────────────
-        // Chỉ gom. Ngưỡng gom đặt trên 16 KB mới có tác dụng: ConPTY trả dữ liệu
-        // theo đợt ~16 KB nên mọi ngưỡng nhỏ hơn bị vượt ngay lập tức (A7).
+        // ── Pipeline đọc -> gom/giải mã biên UTF-8 -> gửi IPC (Strict FIFO) ──
+        // Chỉ có MỘT luồng duy nhất gọi `ch.send(...)`, loại bỏ hoàn toàn lỗi đảo thứ tự
+        // chunk, không cần mutex cho buffer output, không cắt ngang ký tự UTF-8 đa byte,
+        // và ngủ hẳn trong kernel khi terminal rảnh (0 wakeups/giây).
+        let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<Vec<u8>>(PIPE_QUEUE_CAP);
         {
-            let buf = buf.clone();
-            let ch = on_data.clone();
             let alive = alive.clone();
-            let flow = flow.clone();
             std::thread::spawn(move || {
                 let mut chunk = vec![0u8; READ_BUF];
                 loop {
+                    if !alive.load(Ordering::Acquire) {
+                        break;
+                    }
                     match reader.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let out = {
-                                let mut b = buf.lock().unwrap();
-                                b.extend_from_slice(&chunk[..n]);
-                                if b.len() >= READ_BUF {
-                                    Some(std::mem::replace(&mut *b, Vec::with_capacity(READ_BUF)))
-                                } else {
-                                    None
-                                }
-                            };
-                            if let Some(out) = out {
-                                flow.acquire(out.len());
-                                if ch.send(InvokeResponseBody::Raw(out)).is_err() {
-                                    break;
-                                }
+                            if tx_out.send(chunk[..n].to_vec()).is_err() {
+                                break;
                             }
                         }
                     }
                 }
-                alive.store(false, Ordering::Relaxed);
+                // Không hạ `alive` ở đây: thả `tx_out` để luồng Emitter rút sạch mọi chunk
+                // cuối đang nằm trong hàng đợi `rx_out` trước khi chốt `alive = false`.
             });
         }
 
-        // ── thread hẹn giờ ───────────────────────────────────────────────────
-        // Tách riêng vì `read()` là blocking: gộp chung một vòng lặp thì phần dư
-        // sẽ nằm chờ tới khi có byte mới, tức prompt hiện chậm.
         {
-            let buf = buf.clone();
-            let ch = on_data.clone();
+            let ch = on_data;
             let alive = alive.clone();
             let flow = flow.clone();
+            let flush_dur = Duration::from_millis(flush_ms.max(1));
             std::thread::spawn(move || {
-                while alive.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(flush_ms.max(1)));
-                    let out = {
-                        let mut b = buf.lock().unwrap();
-                        if b.is_empty() {
-                            None
-                        } else {
-                            Some(std::mem::replace(&mut *b, Vec::with_capacity(READ_BUF)))
-                        }
+                use std::sync::mpsc::RecvTimeoutError;
+
+                let send_chunk = |out: Vec<u8>| -> bool {
+                    // `flow.acquire` trả `false` ngay lập tức nếu `shutdown()` đã đóng session
+                    // (kể cả với chunk < 512 byte), đồng thời cho phép xả hết buffer khi shell EOF.
+                    if !flow.acquire(out.len()) {
+                        return false;
+                    }
+                    if ch.send(InvokeResponseBody::Raw(out)).is_err() {
+                        alive.store(false, Ordering::Release);
+                        flow.close();
+                        return false;
+                    }
+                    true
+                };
+
+                let mut splitter = Utf8StreamSplitter::with_capacity(READ_BUF);
+                let mut stale_utf8_ticks: u8 = 0;
+
+                loop {
+                    let next = if splitter.is_empty() {
+                        rx_out.recv().map_err(|_| RecvTimeoutError::Disconnected)
+                    } else {
+                        rx_out.recv_timeout(flush_dur)
                     };
-                    if let Some(out) = out {
-                        flow.acquire(out.len());
-                        if ch.send(InvokeResponseBody::Raw(out)).is_err() {
+
+                    match next {
+                        Ok(bytes) => {
+                            stale_utf8_ticks = 0;
+                            splitter.push(&bytes);
+                            if splitter.len() >= READ_BUF {
+                                if let Some(out) = splitter.take_safe() {
+                                    if !send_chunk(out) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            if let Some(out) = splitter.take_safe() {
+                                stale_utf8_ticks = 0;
+                                if !send_chunk(out) {
+                                    break;
+                                }
+                            } else if !splitter.is_empty() {
+                                stale_utf8_ticks = stale_utf8_ticks.saturating_add(1);
+                                if stale_utf8_ticks >= MAX_STALE_UTF8_TICKS {
+                                    stale_utf8_ticks = 0;
+                                    if let Some(out) = splitter.flush_all() {
+                                        if !send_chunk(out) {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            if let Some(out) = splitter.flush_all() {
+                                let _ = send_chunk(out);
+                            }
                             break;
                         }
                     }
                 }
+                alive.store(false, Ordering::Release);
+                flow.close();
             });
         }
 
         let child = Arc::new(Mutex::new(Some(child)));
-        Ok(PtySession { master: pair.master, tx_write, child, flow, alive })
+        let job = Arc::new(Mutex::new(job));
+        Ok(PtySession {
+            master: Mutex::new(Some(pair.master)),
+            tx_write: Mutex::new(Some(tx_write)),
+            child,
+            job,
+            flow,
+            alive,
+        })
     }
 
     /// Gửi dữ liệu tới stdin của tiến trình con thông qua kênh không chặn (non-blocking).
     pub fn write(&self, data: &[u8]) -> Result<()> {
-        self.tx_write.send(data.to_vec()).map_err(|e| anyhow!("{e}"))
+        let tx = self.tx_write.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(tx) = tx else {
+            return Err(anyhow!("pty session is closed"));
+        };
+        tx.send(data.to_vec()).map_err(|e| anyhow!("{e}"))
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        self.master
-            .resize(PtySize {
-                rows: rows.max(1),
-                cols: cols.max(1),
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(|e| anyhow!("resize: {e}"))
+        let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref m) = *master else {
+            return Err(anyhow!("pty session is closed"));
+        };
+        m.resize(PtySize {
+            rows: rows.max(1),
+            cols: cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|e| anyhow!("resize: {e}"))
     }
 
     /// Frontend báo đã ghi xong `k` chunk vào xterm.
@@ -480,25 +838,50 @@ impl PtySession {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
+        self.alive.load(Ordering::Acquire)
     }
 
+    /// Dọn sạch session theo thứ tự an toàn (idempotent):
+    /// 1) Ngắt cờ `alive` & đánh thức mọi `Condvar` đang chờ ACK (`flow.close()`).
+    /// 2) Đóng kênh ghi stdin (`tx_write`) để luồng writer thoát ngay lập tức.
+    /// 3) Kết thúc Windows Job Object (diệt toàn bộ cây tiến trình con) và `child.kill()`.
+    /// 4) Đóng ConPTY `master` để luồng reader nhận EOF tức thì.
+    /// 5) Thu gom exit status (`child.wait()`): đồng bộ khi thoát app (`wait_sync = true`),
+    ///    hoặc trên background thread khi chỉ đóng một pane để không khựng UI/IPC.
+    pub fn shutdown(&self, wait_sync: bool) {
+        self.alive.store(false, Ordering::SeqCst);
+        self.flow.close();
+
+        let _ = self.tx_write.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let master = self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
+
+        if let Some(job) = job {
+            job.terminate();
+            drop(job);
+        }
+
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            drop(master);
+            if wait_sync {
+                let _ = child.wait();
+            } else {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+        } else {
+            drop(master);
+        }
+    }
 }
 
 impl Drop for PtySession {
-    /// Không có cái này thì đóng panel sẽ để lại `pwsh.exe` mồ côi (tiêu chí B4).
-    /// Đưa việc chờ child process sang background thread để không bao giờ chặn UI/IPC thread.
+    /// Đảm bảo đóng panel hay hủy manager không bao giờ bỏ lại `pwsh.exe` mồ côi (tiêu chí B4).
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Relaxed);
-        let child_arc = self.child.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut lock) = child_arc.lock() {
-                if let Some(mut child) = lock.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
-            }
-        });
+        self.shutdown(false);
     }
 }
 
@@ -592,5 +975,47 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(collected.contains("BINBOX_PTY_OK"), "Did not observe shell echo! Output: {collected}");
+    }
+
+    #[test]
+    fn test_flow_close_wakes_blocked_waiter_immediately() {
+        let flow = Arc::new(Flow::new());
+        for _ in 0..MAX_IN_FLIGHT {
+            assert!(flow.acquire(1024));
+        }
+
+        let waiter_flow = Arc::clone(&flow);
+        let start = std::time::Instant::now();
+        let handle = std::thread::spawn(move || waiter_flow.acquire(1024));
+
+        std::thread::sleep(Duration::from_millis(20));
+        flow.close();
+
+        let acquired = handle.join().expect("waiter thread panicked");
+        assert!(!acquired, "closed flow must reject acquire");
+        assert!(
+            start.elapsed() < ACK_TIMEOUT,
+            "flow.close() should wake waiter before ACK_TIMEOUT"
+        );
+        assert!(!flow.acquire(16), "small chunks must also fail once closed");
+    }
+
+    #[test]
+    fn test_utf8_stream_splitter_handles_vietnamese_and_emoji_chunks() {
+        let sample = "Chào BinBox ệ ữ 🚀✨\x1b[36mOK\x1b[0m";
+        let bytes = sample.as_bytes();
+        let mut splitter = Utf8StreamSplitter::with_capacity(32);
+        let mut out = Vec::new();
+        for piece in bytes.chunks(2) {
+            splitter.push(piece);
+            if let Some(ready) = splitter.take_safe() {
+                assert!(std::str::from_utf8(&ready).is_ok());
+                out.extend_from_slice(&ready);
+            }
+        }
+        if let Some(tail) = splitter.flush_all() {
+            out.extend_from_slice(&tail);
+        }
+        assert_eq!(String::from_utf8(out).unwrap(), sample);
     }
 }

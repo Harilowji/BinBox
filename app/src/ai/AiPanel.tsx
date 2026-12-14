@@ -121,6 +121,28 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const saveInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const feedbackTimersRef = useRef<Set<number>>(new Set());
+
+  const scheduleFeedback = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      feedbackTimersRef.current.delete(id);
+      if (mountedRef.current) fn();
+    }, ms);
+    feedbackTimersRef.current.add(id);
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+      for (const id of feedbackTimersRef.current) window.clearTimeout(id);
+      feedbackTimersRef.current.clear();
+    };
+  }, []);
 
   useEffect(() => {
     try {
@@ -165,7 +187,9 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
       // Thử gọi OpenAI-compatible endpoint (Ollama local hoặc API cloud)
       if (trimmedEndpoint && (hasApiKey || isLocalEndpoint)) {
+        abortControllerRef.current?.abort();
         const controller = new AbortController();
+        abortControllerRef.current = controller;
         const timeoutMs = !hasApiKey && isLocalEndpoint ? 3500 : 30000;
         const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
@@ -192,8 +216,10 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
             }),
           });
 
+          if (!mountedRef.current) return;
           if (res.ok) {
             const data = await res.json();
+            if (!mountedRef.current) return;
             const assistantReply =
               data.choices?.[0]?.message?.content || "Không nhận được phản hồi từ mô hình AI.";
             setMessages((prev) => [
@@ -213,17 +239,28 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
             throw new Error(`HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ""}`);
           }
         } catch (fetchErr) {
+          if (!mountedRef.current) return;
           if (hasApiKey || !isLocalEndpoint) {
             throw fetchErr;
           }
           // Ollama local chưa chạy và không có API key -> chuyển sang Offline Assistant
         } finally {
           window.clearTimeout(timer);
+          if (abortControllerRef.current === controller) {
+            abortControllerRef.current = null;
+          }
         }
       }
 
       // Chế độ Smart Assistant mẫu (offline mode / khi chưa cấu hình API key hoặc chưa bật Ollama)
-      await new Promise((r) => setTimeout(r, 350));
+      await new Promise<void>((resolve) => {
+        const id = window.setTimeout(() => {
+          feedbackTimersRef.current.delete(id);
+          resolve();
+        }, 350);
+        feedbackTimersRef.current.add(id);
+      });
+      if (!mountedRef.current) return;
       let demoResponse = "";
 
       const lower = textToSend.toLowerCase();
@@ -254,6 +291,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
         },
       ]);
     } catch (err: any) {
+      if (!mountedRef.current) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -264,7 +302,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
         },
       ]);
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 
@@ -292,14 +330,14 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     }
 
     setRanCmdId(btnId);
-    setTimeout(() => setRanCmdId(null), 2000);
+    scheduleFeedback(() => setRanCmdId(null), 2000);
   };
 
   const openSaveSnippetPrompt = (code: string, btnId: string, lang: string) => {
     setSavingBlock({ id: btnId, code });
     setSaveFileName(suggestFileName(code, lang));
     setSaveError(null);
-    setTimeout(() => saveInputRef.current?.focus(), 20);
+    scheduleFeedback(() => saveInputRef.current?.focus(), 20);
   };
 
   const confirmSaveSnippet = async () => {
@@ -321,21 +359,24 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       const filePath = isAbsolute ? trimmedName : `${normalizedCwd}/${trimmedName.replace(/^[/\\]+/, "")}`;
 
       await invoke("fs_write_text", { path: filePath, content: savingBlock.code });
+      if (!mountedRef.current) return;
       useSessions.getState().openPreview(filePath, "row");
       const savedId = savingBlock.id;
       setSavingBlock(null);
       setSaveError(null);
       setSavedFileId(savedId);
-      setTimeout(() => setSavedFileId(null), 2500);
+      scheduleFeedback(() => setSavedFileId(null), 2500);
     } catch (e: any) {
-      setSaveError(`Lỗi khi lưu file: ${e?.message || String(e)}`);
+      if (mountedRef.current) {
+        setSaveError(`Lỗi khi lưu file: ${e?.message || String(e)}`);
+      }
     }
   };
 
   const copyToClipboard = (text: string, id: string) => {
     writeClipboardText(text).catch(() => {});
     setCopiedId(id);
-    setTimeout(() => setCopiedId(null), 2000);
+    scheduleFeedback(() => setCopiedId(null), 2000);
   };
 
   const renderMessageContent = (content: string, msgId: string) => {

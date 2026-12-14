@@ -5,7 +5,7 @@
  * Vẽ thu nhỏ về cạnh dài 160 px trước rồi mới lượng tử — kết quả gần như không đổi vì
  * QuantizerCelebi vốn chỉ quan tâm phân bố màu.
  */
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { create } from "zustand";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { Score } from "@material/material-color-utilities";
@@ -242,7 +242,15 @@ export function useTheme() {
     };
   }, [setSeed, needsWallpaper, opts.colorSource, opts.colorPreset, opts.wallpaperPath]);
 
-  const scheme = resolveScheme(seed, opts);
+  const scheme = useMemo(
+    () => resolveScheme(seed, opts),
+    [seed, opts.colorSource, opts.colorPreset, opts.scheme, opts.dark, opts.contrast],
+  );
+
+  const xterm = useMemo(
+    () => xtermTheme(scheme, opts),
+    [scheme, opts.dark, opts.termChroma, opts.harmonize],
+  );
 
   useEffect(() => {
     const vars = {
@@ -304,6 +312,6 @@ export function useTheme() {
     error,
     setOpts,
     refresh,
-    xterm: xtermTheme(scheme, opts),
+    xterm,
   };
 }

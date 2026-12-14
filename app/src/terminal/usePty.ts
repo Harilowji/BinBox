@@ -135,16 +135,26 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     term.loadAddon(uni);
     term.unicode.activeVersion = "11";
     term.open(host.current);
+    let id: number | null = null;
+    let disposed = false;
     let webglReleaseTimer: ReturnType<typeof setTimeout> | null = null;
+    let webglRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+    let initialFitFrame: number | null = null;
+    let flushFrame: number | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
     const attachWebgl = () => {
-      if (webglRef.current) return;
+      if (disposed || webglRef.current) return;
       try {
         const gl = new WebglAddon();
         gl.onContextLoss(() => {
           if (webglRef.current === gl) webglRef.current = null;
           try { gl.dispose(); } catch {}
+          if (disposed) return;
           // Tự động khôi phục render canvas thông thường khi mất ngữ cảnh GPU
-          setTimeout(() => {
+          if (webglRefreshTimer) clearTimeout(webglRefreshTimer);
+          webglRefreshTimer = setTimeout(() => {
+            webglRefreshTimer = null;
+            if (disposed) return;
             try {
               term.refresh(0, Math.max(0, term.rows - 1));
             } catch {}
@@ -162,7 +172,9 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     try {
       fit.fit();
     } catch {}
-    requestAnimationFrame(() => {
+    initialFitFrame = requestAnimationFrame(() => {
+      initialFitFrame = null;
+      if (disposed) return;
       try { fit.fit(); } catch {}
     });
     termRef.current = term;
@@ -170,9 +182,6 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     // Không có nó thì mọi phép đo về terminal đều phải suy ra từ pixel hoặc từ DOM, và
     // những thứ như "có đang bôi đen không" thì WebGL renderer chẳng để lại dấu vết nào.
     (host.current as unknown as { __term?: Terminal }).__term = term;
-
-    let id: number | null = null;
-    let disposed = false;
 
     // Hàng đợi cho những gì phải gửi xuống Rust trước khi biết `sessionId`.
     //
@@ -190,7 +199,15 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
 
     const flush = () => {
       flushScheduled = false;
-      if (id === null) return;
+      if (flushFrame !== null) {
+        cancelAnimationFrame(flushFrame);
+        flushFrame = null;
+      }
+      if (flushTimer !== null) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (disposed || id === null) return;
       // Output acknowledgements and queued input (including ConPTY's initial ESC[6n cursor
       // reply and queued run-command payloads) must never stall when a panel is hidden.
       if (pendingIn.length > 0) {
@@ -206,7 +223,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     flushRef.current = flush;
 
     const sendBytes = (bytes: number[]) => {
-      if (bytes.length === 0) return;
+      if (disposed || bytes.length === 0) return;
       notifyTerminalTyping();
       for (let i = 0; i < bytes.length; i++) pendingIn.push(bytes[i]);
       flush();
@@ -216,15 +233,17 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     // Batch các ACK output qua compositor frame để không làm nghẽn vòng lặp IPC của WebView2,
     // đồng thời giữ việc xả ngay lập tức cho các tương tác gõ phím của người dùng.
     const scheduleFlush = () => {
-      if (flushScheduled) return;
+      if (disposed || flushScheduled) return;
       flushScheduled = true;
       if (panelVisibleRef.current && typeof requestAnimationFrame === "function") {
-        requestAnimationFrame(() => {
+        flushFrame = requestAnimationFrame(() => {
+          flushFrame = null;
           flush();
         });
       }
       // Luôn có timeout dự phòng nếu cửa sổ bị thu nhỏ (requestAnimationFrame bị trình duyệt tạm dừng)
-      setTimeout(() => {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
         if (flushScheduled) flush();
       }, 20);
     };
@@ -286,6 +305,8 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
 
     const cols = term.cols > 0 ? term.cols : 80;
     const rows = term.rows > 0 ? term.rows : 24;
+    let lastSentCols = cols;
+    let lastSentRows = rows;
 
     invoke<number>("pty_spawn", {
       shell: opts.shell ?? null,
@@ -303,43 +324,71 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
         setSessionId(newId);
         setState("running");
         flush();
+        // Đồng bộ lại kích thước nếu container đã fit khác trước lúc `pty_spawn` resolve.
+        if (term.rows > 0 && term.cols > 0 && (term.rows !== lastSentRows || term.cols !== lastSentCols)) {
+          lastSentRows = term.rows;
+          lastSentCols = term.cols;
+          invoke("pty_resize", { sessionId: newId, rows: term.rows, cols: term.cols }).catch(() => {});
+        }
         // Chỉ panel đang được chọn mới giành con trỏ, nếu không panel mount sau cùng
         // sẽ cướp focus của panel user vừa bấm vào.
         if (!opts.panelKey || useSessions.getState().focused === opts.panelKey) term.focus();
       })
       .catch((e) => {
+        if (disposed) return;
         const msg = String(e);
         setError(msg);
         setState("error");
-        if (!disposed) {
-          term.writeln(`\r\n\x1b[31m[Terminal spawn error]\x1b[0m ${msg}`);
-        }
+        term.writeln(`\r\n\x1b[31m[Terminal spawn error]\x1b[0m ${msg}`);
       });
 
     // `fit()` chạy ngay mỗi khung hình để canvas không bị co giãn méo, nhưng `pty_resize`
-    // thì hoãn 90ms. Bản trước gộp cả hai vào một `requestAnimationFrame`, nên kéo gutter
-    // hay chạy hoạt ảnh trượt panel là bắn IPC mỗi khung — shell vẽ lại prompt liên tục.
+    // hoãn 90ms và bỏ qua nếu số hàng/cột không đổi — tránh ép ConPTY/TUI vẽ lại liên tục
+    // và nhảy scroll khi đang kéo thanh chia.
     let resizeTimer: number | null = null;
     let resizeFrame: number | null = null;
     const fitAtNextFrame = () => {
       resizeFrame = null;
+      if (disposed || !panelVisibleRef.current) return;
+      const el = host.current;
+      if (!el || el.clientWidth < 16 || el.clientHeight < 16) return;
+
+      const activeBuf = term.buffer.active;
+      const wasAtBottom = activeBuf.viewportY >= activeBuf.baseY;
       try {
         fit.fit();
       } catch {
         /* container chưa có kích thước */
       }
-      if (id !== null && term.rows > 0 && term.cols > 0) {
+      if (wasAtBottom) {
+        try {
+          term.scrollToBottom();
+        } catch {}
+      }
+
+      if (
+        id !== null &&
+        term.rows > 0 &&
+        term.cols > 0 &&
+        (term.rows !== lastSentRows || term.cols !== lastSentCols)
+      ) {
         if (resizeTimer) clearTimeout(resizeTimer);
         resizeTimer = window.setTimeout(() => {
+          resizeTimer = null;
+          if (disposed || id === null) return;
+          if (term.rows <= 0 || term.cols <= 0) return;
+          if (term.rows === lastSentRows && term.cols === lastSentCols) return;
+          lastSentRows = term.rows;
+          lastSentCols = term.cols;
           invoke("pty_resize", { sessionId: id, rows: term.rows, cols: term.cols }).catch(() => {});
-        }, 30);
+        }, 90);
       }
     };
     const handleResize = () => {
       // ResizeObserver can batch several geometry changes before a paint (especially while
       // dragging a divider). Fit once at the next compositor frame, then keep the existing
       // debounced PTY resize so the shell itself is not redrawn for every pixel moved.
-      if (resizeFrame === null) resizeFrame = requestAnimationFrame(fitAtNextFrame);
+      if (!disposed && resizeFrame === null) resizeFrame = requestAnimationFrame(fitAtNextFrame);
     };
 
     visibilityHandlerRef.current = (visible) => {
@@ -371,9 +420,9 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     window.addEventListener("resize", handleResize);
 
     const poll = setInterval(async () => {
-      if (id === null || !panelVisibleRef.current) return;
+      if (disposed || id === null || !panelVisibleRef.current) return;
       const alive = await invoke<boolean>("pty_alive", { sessionId: id }).catch(() => true);
-      if (!alive) setState("exited");
+      if (!disposed && !alive) setState("exited");
     }, 1000);
 
     // Cố ý KHÔNG dùng `term.onTitleChange` (OSC 0/2) để đặt tên panel: ConPTY khởi động
@@ -382,14 +431,19 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     // của ta phát ra lúc bấm Enter — chắc chắn hơn hẳn.
     const tracker = new Osc133Tracker(
       term,
-      (newBlocks) => setBlocks(newBlocks),
-      (cmd) => setRunning(cmd),
+      (newBlocks) => {
+        if (!disposed) setBlocks(newBlocks);
+      },
+      (cmd) => {
+        if (!disposed) setRunning(cmd);
+      },
     );
     trackerRef.current = tracker;
 
     // OSC 7 — shell báo thư mục hiện tại sau mỗi prompt. Đây là nguồn duy nhất biết được
     // `cd` đã đi đâu; `opts.cwd` chỉ là thư mục lúc *mở* panel và đứng yên mãi mãi.
     const oscCwd = term.parser.registerOscHandler(7, (data) => {
+      if (disposed) return true;
       const m = /^file:\/\/[^/]*\/(.*)$/.exec(data.trim());
       if (m) {
         try {
@@ -536,8 +590,15 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
 
     return () => {
       disposed = true;
-      if (activePanelKey) mountedPtyPanels.delete(activePanelKey);
+      if (activePanelKey) {
+        mountedPtyPanels.delete(activePanelKey);
+        queuedPanelCommands.delete(activePanelKey);
+      }
       if (webglReleaseTimer) clearTimeout(webglReleaseTimer);
+      if (webglRefreshTimer) clearTimeout(webglRefreshTimer);
+      if (initialFitFrame !== null) cancelAnimationFrame(initialFitFrame);
+      if (flushFrame !== null) cancelAnimationFrame(flushFrame);
+      if (flushTimer) clearTimeout(flushTimer);
       visibilityHandlerRef.current = () => undefined;
       clearInterval(poll);
       ro.disconnect();
@@ -549,10 +610,16 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       sendBytesRef.current = () => {};
       linkDisposable.dispose();
       oscCwd.dispose();
+      tracker.dispose();
+      if (trackerRef.current === tracker) trackerRef.current = null;
+      if (webglRef.current) {
+        const gl = webglRef.current;
+        webglRef.current = null;
+        try { gl.dispose(); } catch {}
+      }
       if (id !== null) invoke("pty_kill", { sessionId: id }).catch(() => {});
       term.dispose();
       if (termRef.current === term) termRef.current = null;
-      webglRef.current = null;
     };
   }, []);
 

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Globe, Search } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { safeListen } from "../utils/safeListen";
 import { useSessions } from "../store/sessions";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 import {
@@ -202,40 +202,21 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
   // panel đóng nó và quay về iframe kèm banner, thay vì để lại một ô trống im lặng.
   useEffect(() => {
     if (!nativeLabel) return;
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-    listen<string>("browser-failed", (event) => {
+    return safeListen<string>("browser-failed", (event) => {
       if (event.payload === nativeLabel) failNative("the page process stopped responding");
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nativeLabel]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-
     // WebView2 bắt F5 ở tầng native trước cả document, đặc biệt khi focus nằm trong
     // trang khác origin. Backend chặn việc reload nguyên Tethys rồi phát tín hiệu này;
     // chỉ panel web đang được chọn mới nạp lại nội dung của chính nó.
-    listen<string>("app-shortcut", (event) => {
+    const disposeShortcut = safeListen<string>("app-shortcut", (event) => {
       if (event.payload === "reload-web" && useSessions.getState().focused === panelKey) {
         reloadCurrent();
       }
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+    });
 
     const onFallbackReload = () => {
       if (useSessions.getState().focused === panelKey) reloadCurrent();
@@ -243,8 +224,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
     window.addEventListener("binbox:web-reload", onFallbackReload);
 
     return () => {
-      disposed = true;
-      unlisten?.();
+      disposeShortcut();
       window.removeEventListener("binbox:web-reload", onFallbackReload);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps

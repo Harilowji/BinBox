@@ -53,18 +53,27 @@ impl WeManager {
         let cfg_clone = config_path.clone();
         let cache_clone = cache_dir.clone();
         let last_info = Arc::clone(&self.last_info);
+        let is_active_init = Arc::clone(&self.is_active);
 
         tauri::async_runtime::spawn_blocking(move || {
+            if !is_active_init.load(Ordering::SeqCst) {
+                return;
+            }
             if let Ok(info) = parse_active_wallpaper(&cfg_clone, &cache_clone) {
-                let mut info_lock = last_info.lock().unwrap();
-                *info_lock = Some(info.clone());
+                if !is_active_init.load(Ordering::SeqCst) {
+                    return;
+                }
+                {
+                    let mut info_lock = last_info.lock().unwrap_or_else(|e| e.into_inner());
+                    *info_lock = Some(info.clone());
+                }
                 let _ = app_handle.emit("tauri://wallpaper-palette-updated", &info);
                 let _ = app_handle.emit("wallpaper-engine:changed", &info);
             }
         });
 
         // 2. Thiết lập watcher bằng notify
-        let mut w_lock = self.watcher.lock().map_err(|e| e.to_string())?;
+        let mut w_lock = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         if w_lock.is_none() {
             let app_handle = app.clone();
             let is_active = Arc::clone(&self.is_active);
@@ -98,7 +107,9 @@ impl WeManager {
                             if touches_config {
                                 // Debounce 250ms
                                 {
-                                    let mut trig = last_trigger.lock().unwrap();
+                                    let mut trig = last_trigger
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner());
                                     if trig.elapsed().as_millis() < 250 {
                                         return;
                                     }
@@ -109,23 +120,37 @@ impl WeManager {
                                 let cfg_cloned = cfg_clone.clone();
                                 let cache_cloned = cache_clone.clone();
                                 let last_info_cloned = Arc::clone(&last_info);
+                                let is_active_cloned = Arc::clone(&is_active);
 
                                 // Chạy I/O trên background thread không chặn main thread
                                 tauri::async_runtime::spawn_blocking(move || {
                                     // Đợi một khoảng ngắn để Wallpaper Engine hoàn tất ghi file
                                     std::thread::sleep(std::time::Duration::from_millis(80));
+                                    if !is_active_cloned.load(Ordering::SeqCst) {
+                                        return;
+                                    }
 
                                     if let Ok(new_info) =
                                         parse_active_wallpaper(&cfg_cloned, &cache_cloned)
                                     {
-                                        let mut info_lock = last_info_cloned.lock().unwrap();
-                                        let changed = match &*info_lock {
-                                            Some(old) => old != &new_info,
-                                            None => true,
+                                        if !is_active_cloned.load(Ordering::SeqCst) {
+                                            return;
+                                        }
+                                        let changed = {
+                                            let mut info_lock = last_info_cloned
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner());
+                                            let is_diff = match &*info_lock {
+                                                Some(old) => old != &new_info,
+                                                None => true,
+                                            };
+                                            if is_diff {
+                                                *info_lock = Some(new_info.clone());
+                                            }
+                                            is_diff
                                         };
 
                                         if changed {
-                                            *info_lock = Some(new_info.clone());
                                             let _ = app_cloned.emit(
                                                 "tauri://wallpaper-palette-updated",
                                                 &new_info,
@@ -154,6 +179,13 @@ impl WeManager {
         }
 
         Ok(())
+    }
+
+    /// Dừng hẳn watcher OS khi thoát ứng dụng.
+    pub fn shutdown(&self) {
+        self.is_active.store(false, Ordering::SeqCst);
+        let mut w_lock = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        *w_lock = None;
     }
 
     /// Lấy thông tin wallpaper hiện tại

@@ -1,20 +1,20 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { listen } from "@tauri-apps/api/event";
 import { Tiles } from "./layout/Tiles";
 import { useSessions, type PanelType, type Workspace } from "./store/sessions";
 import { useTheme, useThemeStore } from "./theme/useTheme";
 import { TERM_OPACITY_MAX, TERM_OPACITY_MIN } from "./theme/palette";
 import { CommandPalette } from "./palette/CommandPalette";
 import type { CommandItem } from "./palette/commands";
-import { Titlebar } from "./titlebar/Titlebar";
+import { Titlebar, type WorkspaceTab } from "./titlebar/Titlebar";
 import { Dock, type DockItem } from "./dock/Dock";
 import { Folder, Globe, MonitorCog, Settings, Sparkles, Terminal } from "lucide-react";
 import { setSurfaceBlocker } from "./web/surfaceVisibility";
 import { BackgroundLayer } from "./components/BackgroundLayer";
 import { useBackgroundStore } from "./store/settings";
+import { safeListen, safeSubscribe } from "./utils/safeListen";
 
 // Popup phụ trợ, không phải màn hình mặc định — nạp khi cần giống mọi panel khác trong Tiles.
 const SettingsModal = lazy(() => import("./settings/SettingsModal").then(({ SettingsModal }) => ({ default: SettingsModal })));
@@ -26,9 +26,8 @@ const WORKSPACE_NAV_REVEAL_MS = 1100;
 
 export default function App() {
   const { xterm, source, wallpaper, opts, setOpts, refresh } = useTheme();
-  const tree = useSessions((s) => s.tree);
-  const panels = useSessions((s) => s.panels);
-  const focused = useSessions((s) => s.focused);
+  // Chỉ theo dõi có panel hay không (boolean) để kéo thanh chia không re-render toàn bộ App.
+  const tree = useSessions((s) => s.tree !== null);
   const split = useSessions((s) => s.split);
   const remove = useSessions((s) => s.remove);
   const move = useSessions((s) => s.move);
@@ -39,19 +38,16 @@ export default function App() {
   const duplicate = useSessions((s) => s.duplicate);
   const hydrated = useSessions((s) => s.hydrated);
   const setHydrated = useSessions((s) => s.setHydrated);
-  const workspaces = useSessions((s) => s.workspaces);
-  const activeWorkspaceId = useSessions((s) => s.activeWorkspaceId);
-  const switchWorkspace = useSessions((s) => s.switchWorkspace);
   const cycleWorkspace = useSessions((s) => s.cycleWorkspace);
   const addWorkspace = useSessions((s) => s.addWorkspace);
-  const removeWorkspace = useSessions((s) => s.removeWorkspace);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const backgroundSettings = useBackgroundStore((s) => s.background);
+  const backgroundMode = useBackgroundStore((s) => s.background.mode);
   const [navKeyboardReveal, setNavKeyboardReveal] = useState(false);
   const fullscreenState = useRef(false);
   const fullscreenTogglePending = useRef(false);
+  const fullscreenTimerRef = useRef<number | null>(null);
   const workspaceNavTimerRef = useRef<number | null>(null);
   const panelFocusFrameRef = useRef<number | null>(null);
 
@@ -85,6 +81,9 @@ export default function App() {
     if (workspaceNavTimerRef.current !== null) {
       window.clearTimeout(workspaceNavTimerRef.current);
     }
+    if (fullscreenTimerRef.current !== null) {
+      window.clearTimeout(fullscreenTimerRef.current);
+    }
     if (panelFocusFrameRef.current !== null) {
       window.cancelAnimationFrame(panelFocusFrameRef.current);
     }
@@ -105,7 +104,11 @@ export default function App() {
         invoke("frontend_error", { message: `fullscreen change failed: ${String(error)}` }).catch(() => {});
       })
       .finally(() => {
-        window.setTimeout(() => {
+        if (fullscreenTimerRef.current !== null) {
+          window.clearTimeout(fullscreenTimerRef.current);
+        }
+        fullscreenTimerRef.current = window.setTimeout(() => {
+          fullscreenTimerRef.current = null;
           fullscreenTogglePending.current = false;
         }, 180);
       });
@@ -116,24 +119,11 @@ export default function App() {
   }, [setFullscreen]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-
     // F11 là browser accelerator của WebView2 nên keydown trong document không đáng tin
     // khi focus đang ở iframe/xterm. Backend giữ phím ở tầng native rồi chuyển về đây.
-    listen<string>("app-shortcut", (event) => {
+    return safeListen<string>("app-shortcut", (event) => {
       if (event.payload === "toggle-fullscreen") toggleFullscreen();
-    })
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
+    });
   }, [toggleFullscreen]);
   // Native browser overlay là cửa sổ riêng do main window sở hữu, nên Windows luôn vẽ nó
   // trên shell. Palette và Settings phải nói ra là mình đang mở để overlay tự ẩn đi;
@@ -150,10 +140,7 @@ export default function App() {
   // đây. Backend chỉ giữ đúng những tổ hợp Tethys gán rồi kể lại; dựng lại `KeyboardEvent`
   // để bảng phím tắt bên dưới vẫn là nguồn sự thật duy nhất.
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let disposed = false;
-
-    listen<{ key: string; code: string; ctrl: boolean; alt: boolean; shift: boolean }>(
+    return safeListen<{ key: string; code: string; ctrl: boolean; alt: boolean; shift: boolean }>(
       "browser-key",
       (event) => {
         const { key, code, ctrl, alt, shift } = event.payload;
@@ -169,17 +156,7 @@ export default function App() {
           }),
         );
       },
-    )
-      .then((fn) => {
-        if (disposed) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
-
-    return () => {
-      disposed = true;
-      unlisten?.();
-    };
+    );
   }, []);
 
   // CSS controls the webview only; the actual Acrylic/Mica surface belongs to Windows.
@@ -297,40 +274,73 @@ export default function App() {
     });
   }, [split, openPreview, restore, setOpts, setHydrated]);
 
-  // Tự động lưu trạng thái khi layout, workspaces hoặc cài đặt thay đổi (debounce 500ms)
+  // Tự động lưu trạng thái khi layout, workspaces hoặc cài đặt thay đổi (debounce 500ms).
+  // Lắng nghe thẳng trên Zustand store thay vì subscribe vào React state của App để kéo thanh
+  // chia ở 60fps không làm re-render toàn bộ App, Titlebar hay Dock.
   useEffect(() => {
-    // Không để state mặc định ghi đè state trên đĩa trong lúc IPC khởi động còn đang nạp.
     if (!hydrated) return;
-    const timer = setTimeout(() => {
-      invoke("storage_save_state", {
-        state: {
-          layout: tree,
-          panels,
-          focused,
-          theme_opts: opts,
-          workspaces,
-          active_workspace_id: activeWorkspaceId,
-          background_settings: backgroundSettings,
-        },
-      }).catch(() => {});
-    }, 500);
+    let timer: number | null = null;
+    const scheduleSave = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        const s = useSessions.getState();
+        const themeOpts = useThemeStore.getState().opts;
+        const bg = useBackgroundStore.getState().background;
+        invoke("storage_save_state", {
+          state: {
+            layout: s.tree,
+            panels: s.panels,
+            focused: s.focused,
+            theme_opts: themeOpts,
+            workspaces: s.workspaces,
+            active_workspace_id: s.activeWorkspaceId,
+            background_settings: bg,
+          },
+        }).catch(() => {});
+      }, 500);
+    };
 
-    return () => clearTimeout(timer);
-  }, [hydrated, tree, panels, focused, opts, workspaces, activeWorkspaceId, backgroundSettings]);
+    scheduleSave();
+    const unsubSessions = useSessions.subscribe((next, prev) => {
+      if (
+        next.tree !== prev.tree ||
+        next.panels !== prev.panels ||
+        next.focused !== prev.focused ||
+        next.workspaces !== prev.workspaces ||
+        next.activeWorkspaceId !== prev.activeWorkspaceId
+      ) {
+        scheduleSave();
+      }
+    });
+    const unsubTheme = useThemeStore.subscribe((next, prev) => {
+      if (next.opts !== prev.opts) scheduleSave();
+    });
+    const unsubBg = useBackgroundStore.subscribe((next, prev) => {
+      if (next.background !== prev.background) scheduleSave();
+    });
 
-  // Kéo thả file từ bên ngoài vào cửa sổ -> mở Preview
+    return () => {
+      unsubSessions();
+      unsubTheme();
+      unsubBg();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [hydrated]);
+
+  // Kéo thả file từ bên ngoài vào cửa sổ -> mở Preview (race-free khi unmount sớm)
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
     // Vite preview has no Tauri bridge. Drag-and-drop remains native in the desktop
     // app, while this guard lets visual QA render without console errors.
-    let webview;
+    let webview: ReturnType<typeof getCurrentWebview>;
     try {
       webview = getCurrentWebview();
     } catch {
       return;
     }
-    webview
-      .onDragDropEvent((event) => {
+    return safeSubscribe((isDisposed) =>
+      webview.onDragDropEvent((event) => {
+        if (isDisposed()) return;
         if (event.payload.type === "drop") {
           const paths = event.payload.paths;
           if (paths && paths.length > 0) {
@@ -350,15 +360,8 @@ export default function App() {
             openPreview(paths[0], "row");
           }
         }
-      })
-      .then((fn) => {
-        unlisten = fn;
-      })
-      .catch(() => {});
-
-    return () => {
-      if (unlisten) unlisten();
-    };
+      }),
+    );
   }, [openPreview]);
 
   // Đọc thẳng từ store thay vì đóng gói `opts` vào closure: hàm này bị cả handler phím tắt
@@ -925,7 +928,7 @@ export default function App() {
         // Bề mặt phẳng là một lớp override cuối `App.css`, không phải một bộ CSS thứ hai:
         // nó chỉ tắt blur, bóng và độ trong, còn hình khối vẫn của bản gốc.
         (opts.surfaceStyle === "flat" ? " surface-flat" : "") +
-        (backgroundSettings.mode !== "solid" ? " has-unified-bg" : "")
+        (backgroundMode !== "solid" ? " has-unified-bg" : "")
       }
       data-tauri-drag-region
       onMouseDown={handleAppMouseDown}
@@ -934,7 +937,7 @@ export default function App() {
 
       {/* Bề mặt phẳng thì không có gì nằm sau panel để mà nhìn xuyên — vẽ ảnh nền lúc đó
           chỉ là bắt GPU tô một tấm 4K rồi che kín nó lại. */}
-      {wallpaper && opts.surfaceStyle !== "flat" && backgroundSettings.mode === "solid" && (
+      {wallpaper && opts.surfaceStyle !== "flat" && backgroundMode === "solid" && (
         <div
           className="app-wallpaper-bg"
           data-tauri-drag-region
@@ -942,18 +945,7 @@ export default function App() {
         />
       )}
 
-      <Titlebar
-        tabs={workspaces}
-        activeTab={activeWorkspaceId}
-        onSelectTab={switchWorkspace}
-        onAddTab={() =>
-          addWorkspace(
-            undefined,
-            "__TAURI_INTERNALS__" in window ? undefined : { type: "explorer" },
-          )
-        }
-        onCloseTab={removeWorkspace}
-      />
+      <WorkspaceTitlebar />
 
       <main className="canvas" data-tauri-drag-region>
         <Tiles theme={xterm} />
@@ -980,3 +972,40 @@ export default function App() {
     </div>
   );
 }
+
+/**
+ * Cô lập Titlebar khỏi thay đổi tỉ lệ cây layout (`tree`/`ratio`) khi kéo thanh chia:
+ * chỉ re-render khi danh sách id/tên workspace hoặc `activeWorkspaceId` thật sự đổi.
+ */
+const WorkspaceTitlebar = memo(function WorkspaceTitlebar() {
+  const activeWorkspaceId = useSessions((s) => s.activeWorkspaceId);
+  const switchWorkspace = useSessions((s) => s.switchWorkspace);
+  const addWorkspace = useSessions((s) => s.addWorkspace);
+  const removeWorkspace = useSessions((s) => s.removeWorkspace);
+  const tabSignature = useSessions((s) =>
+    s.workspaces.map((w) => `${w.id}\u0000${w.name}`).join("\u0001"),
+  );
+  const tabs: WorkspaceTab[] = useMemo(
+    () =>
+      useSessions.getState().workspaces.map((w) => ({
+        id: w.id,
+        name: w.name,
+      })),
+    [tabSignature],
+  );
+
+  return (
+    <Titlebar
+      tabs={tabs}
+      activeTab={activeWorkspaceId}
+      onSelectTab={switchWorkspace}
+      onAddTab={() =>
+        addWorkspace(
+          undefined,
+          "__TAURI_INTERNALS__" in window ? undefined : { type: "explorer" },
+        )
+      }
+      onCloseTab={removeWorkspace}
+    />
+  );
+});

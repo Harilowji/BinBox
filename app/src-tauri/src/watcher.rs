@@ -103,6 +103,15 @@ impl WatcherManager {
         }
         Ok(())
     }
+
+    /// Giải phóng OS watcher thread sạch sẽ khi thoát ứng dụng.
+    pub fn shutdown(&self) {
+        let mut paths = self.watched_paths.lock().unwrap_or_else(|e| e.into_inner());
+        paths.clear();
+        drop(paths);
+        let mut w_lock = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
+        *w_lock = None;
+    }
 }
 
 #[tauri::command]

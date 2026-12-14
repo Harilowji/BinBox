@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ITheme } from "@xterm/xterm";
 import { TerminalPanel } from "../terminal/TerminalPanel";
 import { useSessions, type Panel } from "../store/sessions";
@@ -136,6 +136,13 @@ export function Tiles({ theme }: Props) {
     const map = new Map<string, Panel>();
     workspaces.forEach((w) => w.panels.forEach((p) => map.set(p.key, p)));
     panels.forEach((p) => map.set(p.key, p));
+    // Dọn các key đã bị đóng vĩnh viễn khỏi tập mounted/lastRects để tránh rò rỉ bộ nhớ theo thời gian.
+    for (const key of mounted.current) {
+      if (!map.has(key)) mounted.current.delete(key);
+    }
+    for (const key of lastRects.current.keys()) {
+      if (!map.has(key)) lastRects.current.delete(key);
+    }
     return Array.from(map.values()).filter((p) => mounted.current.has(p.key));
   }, [workspaces, panels, layout]);
 
@@ -214,6 +221,25 @@ export function Tiles({ theme }: Props) {
     return () => clearTimeout(t);
   }, [allPanels]);
 
+  const rectOrder = useMemo(() => {
+    const order = new Map<string, number>();
+    let idx = 0;
+    layout.rects.forEach((_r, k) => {
+      order.set(k, idx++);
+    });
+    return order;
+  }, [layout]);
+
+  const leavingOrder = useMemo(() => {
+    const order = new Map<string, number>();
+    if (!workspaceTransition) return order;
+    let idx = 0;
+    workspaceTransition.layout.rects.forEach((_r, k) => {
+      order.set(k, idx++);
+    });
+    return order;
+  }, [workspaceTransition]);
+
   return (
     <div
       ref={hostRef}
@@ -234,8 +260,8 @@ export function Tiles({ theme }: Props) {
               ? "entering-" + (workspaceTransition.direction === 1 ? "right" : "left")
               : undefined;
           const workspaceOrder = leaving
-            ? Array.from(workspaceTransition?.layout.rects.keys() ?? []).indexOf(p.key)
-            : Array.from(layout.rects.keys()).indexOf(p.key);
+            ? leavingOrder.get(p.key) ?? -1
+            : rectOrder.get(p.key) ?? -1;
           return (
             <PanelHost
               key={p.key}
@@ -274,21 +300,26 @@ export function Tiles({ theme }: Props) {
   );
 }
 
-function PanelHost({
-  panel,
-  rect,
-  visible,
-  theme,
-  workspaceMotion,
-  workspaceOrder,
-}: {
+type PanelHostProps = {
   panel: Panel;
   rect: Rect;
   visible: boolean;
   theme?: ITheme;
   workspaceMotion?: string;
   workspaceOrder: number;
-}) {
+};
+
+const sameRect = (a: Rect, b: Rect) =>
+  a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+
+const PanelHost = memo(function PanelHost({
+  panel,
+  rect,
+  visible,
+  theme,
+  workspaceMotion,
+  workspaceOrder,
+}: PanelHostProps) {
   const previousRect = useRef<Rect | null>(null);
   const frameRef = useRef<number | null>(null);
   const motionTimerRef = useRef<number | null>(null);
@@ -314,7 +345,12 @@ function PanelHost({
     const previous = previousRect.current;
     previousRect.current = rect;
 
+    const liveResizing =
+      document.body.classList.contains("resizing-layout") ||
+      document.body.classList.contains("resizing-window");
+
     const flipping =
+      !liveResizing &&
       !workspaceMotion &&
       !!previous &&
       visible &&
@@ -332,6 +368,11 @@ function PanelHost({
         cancelAnimationFrame(frameRef.current);
         frameRef.current = null;
       }
+      if (motionTimerRef.current !== null) {
+        window.clearTimeout(motionTimerRef.current);
+        motionTimerRef.current = null;
+      }
+      setMotionArmed(false);
       setMotionOffset(null);
       return;
     }
@@ -424,9 +465,16 @@ function PanelHost({
       </div>
     </div>
   );
-}
+}, (prev, next) =>
+  prev.panel === next.panel &&
+  prev.visible === next.visible &&
+  prev.theme === next.theme &&
+  prev.workspaceMotion === next.workspaceMotion &&
+  prev.workspaceOrder === next.workspaceOrder &&
+  sameRect(prev.rect, next.rect),
+);
 
-function Gutter({ info }: { info: GutterInfo }) {
+const Gutter = memo(function Gutter({ info }: { info: GutterInfo }) {
   const resize = useSessions((s) => s.resize);
   const [active, setActive] = useState(false);
   const resizeCleanupRef = useRef<((updateMountedState?: boolean) => void) | null>(null);
@@ -438,6 +486,13 @@ function Gutter({ info }: { info: GutterInfo }) {
       if (e.button !== 0) return;
       e.preventDefault();
       resizeCleanupRef.current?.(true);
+
+      // Ghi nhớ ô nhập liệu terminal đang focus để khôi phục nếu WebView2 đánh rơi focus khi kéo thanh chia.
+      const prevFocused =
+        document.activeElement instanceof HTMLElement &&
+        document.activeElement.classList.contains("xterm-helper-textarea")
+          ? document.activeElement
+          : null;
 
       const el = e.currentTarget;
       const pointerId = e.pointerId;
@@ -494,6 +549,9 @@ function Gutter({ info }: { info: GutterInfo }) {
         pendingRatio = null;
         if (updateMountedState) setActive(false);
         document.body.classList.remove("resizing-layout");
+        if (updateMountedState && prevFocused?.isConnected && document.activeElement !== prevFocused) {
+          prevFocused.focus({ preventScroll: true });
+        }
         if (resizeCleanupRef.current === sessionCleanup) resizeCleanupRef.current = null;
       };
 
@@ -526,7 +584,12 @@ function Gutter({ info }: { info: GutterInfo }) {
       <span className="gutter-grip" />
     </div>
   );
-}
+}, (prev, next) =>
+  prev.info.id === next.info.id &&
+  prev.info.dir === next.info.dir &&
+  sameRect(prev.info.rect, next.info.rect) &&
+  sameRect(prev.info.parent, next.info.parent),
+);
 
 const ZONE_LABEL: Record<string, string> = {
   left: "Split to the left",

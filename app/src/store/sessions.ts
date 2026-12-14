@@ -360,6 +360,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
     set((s) => {
       if (!s.tree) return s;
       const nextTree = setRatio(s.tree, path, ratio);
+      if (nextTree === s.tree) return s;
       const nextWorkspaces = s.workspaces.map((w) =>
         w.id === s.activeWorkspaceId ? { ...w, tree: nextTree } : w,
       );

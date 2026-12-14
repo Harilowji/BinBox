@@ -181,6 +181,72 @@ body {
     transparent
   ) !important;
   backdrop-filter: blur(12px) !important;
+  border-color: color-mix(in srgb, var(--ui-on-surface) 14%, var(--ui-outline-variant));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ui-on-surface) 14%, transparent);
+}
+
+/* Giữ chữ rõ nét trên nền live wallpaper chuyển động mà không tăng độ đục lớp kính */
+.app.has-unified-bg .tb-bar .brand-name,
+.app.has-unified-bg .tb-bar .tab-face,
+.app.has-unified-bg .tb-bar .clock-pill,
+.app.has-unified-bg .panel.terminal-panel .panel-head .ttl,
+.app.has-unified-bg .panel.terminal-panel .panel-head .sub,
+.app.has-unified-bg .ai-panel .panel-head .ttl {
+  text-shadow: 0 1px 2px color-mix(in srgb, var(--ui-scrim) 58%, transparent);
+}
+
+.app.has-unified-bg .panel.terminal-panel .panel-head .sub {
+  opacity: 0.84;
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-panel {
+  background: color-mix(
+    in srgb,
+    var(--ui-surface-container-lowest) 78%,
+    transparent
+  );
+  border-color: color-mix(in srgb, var(--ui-on-surface) 12%, var(--ui-outline-variant));
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-panel .panel-head {
+  background: color-mix(
+    in srgb,
+    var(--ui-surface-container-low) 74%,
+    transparent
+  );
+}
+
+.app.has-unified-bg:not(.surface-flat) .panel-host.on .ai-panel .panel-head {
+  background: color-mix(
+    in srgb,
+    var(--ui-surface-container-high) 82%,
+    transparent
+  );
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-message.assistant .ai-bubble {
+  background: color-mix(in srgb, var(--ui-surface-container) 78%, transparent);
+  border-color: color-mix(in srgb, var(--ui-on-surface) 12%, var(--ui-outline-variant));
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-code-block {
+  background: color-mix(in srgb, var(--ui-surface-container-high) 80%, transparent);
+  border-color: color-mix(in srgb, var(--ui-on-surface) 12%, var(--ui-outline-variant));
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-input-bar {
+  background: color-mix(in srgb, var(--ui-surface-container-low) 76%, transparent);
+  border-top-color: color-mix(in srgb, var(--ui-on-surface) 12%, var(--ui-outline-variant));
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-textarea,
+.app.has-unified-bg:not(.surface-flat) .ai-quick-chip {
+  background: color-mix(in srgb, var(--ui-surface-container-lowest) 72%, transparent);
+  border-color: color-mix(in srgb, var(--ui-on-surface) 14%, var(--ui-outline-variant));
+}
+
+.app.has-unified-bg:not(.surface-flat) .ai-config-drawer {
+  background: color-mix(in srgb, var(--ui-surface-container-high) 84%, transparent);
 }
 
 /* Unified Background Layer (Solid, Custom Image, Wallpaper Engine Sync) */
@@ -475,7 +541,7 @@ body {
 .tab-item:not(.active):hover .tab-face {
   background: color-mix(in srgb, var(--ui-on-surface) 8%, transparent);
   color: var(--ui-on-surface);
-  transform: translateY(-1px);
+  transform: translate3d(0, -1px, 0);
 }
 
 .tab-item.active .tab-face {
@@ -507,12 +573,16 @@ body {
   border-radius: var(--r-full);
   opacity: 0;
   -webkit-app-region: no-drag;
-  transition: opacity 90ms ease, background 90ms ease;
+  transition:
+    opacity var(--motion-fast) var(--e-standard),
+    background-color var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-spring-soft);
 }
 /* Nút đóng chỉ hiện khi rê vào đúng tab đó — bốn dấu × nằm sẵn trên thanh là bốn thứ
    nhấp nháy trong tầm mắt suốt ngày, mà đóng workspace là việc hoạn hữu. */
-.tab-item:hover .tab-close { opacity: 0.75; }
-.tab-close { width: 18px; height: 18px; margin-right: -4px; }
+.tab-close { width: 18px; height: 18px; margin-right: -4px; transform: scale(0.86); }
+.tab-item:hover .tab-close,
+.tab-close:focus-visible { opacity: 0.78; transform: scale(1); }
 /* Nút thêm workspace là *hành động*, không phải một tab nữa — cho nó một mặt tonal riêng
    để mắt không xếp nó vào cùng hàng với các tab. */
 .tab-add {
@@ -573,7 +643,10 @@ body {
   white-space: nowrap;
   cursor: pointer;
   -webkit-app-region: no-drag;
-  transition: background var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+  transition:
+    background-color var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-spring-soft),
+    opacity var(--motion-fast) var(--e-standard);
 }
 .update-pill:hover:not(:disabled) {
   background: color-mix(in srgb, var(--ui-primary) 28%, var(--ui-surface));
@@ -935,6 +1008,7 @@ body.resizing-window .gutter,
 .panel.terminal-panel .head-chips { max-width: 160px; }
 
 .panel-head {
+  position: relative;
   flex: none;
   height: var(--head-h);
   display: flex;
@@ -951,7 +1025,40 @@ body.resizing-window .gutter,
   user-select: none;
   cursor: grab;
   touch-action: none;
-  transition: background 140ms var(--e-standard);
+  transition:
+    background-color var(--motion-fast) var(--e-standard),
+    border-bottom-color var(--motion-fast) var(--e-standard);
+}
+/* Chỉ báo focus mép trên 2px chạy hoàn toàn trên GPU compositor (transform + opacity)
+   để nhận diện ngay pane đang hoạt động khi mở nhiều terminal song song, không neon glow. */
+.panel-head::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: var(--ui-primary);
+  pointer-events: none;
+  opacity: 0;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition:
+    transform var(--motion-medium) var(--e-emphasized),
+    opacity var(--motion-fast) var(--e-standard);
+}
+.panel-host.on .panel-head {
+  border-bottom-color: color-mix(in srgb, var(--ui-primary) 42%, transparent);
+}
+.panel-host.on .panel-head::after {
+  opacity: 1;
+  transform: scaleX(1);
+}
+.panel-host:not(.on) .panel-head .ttl {
+  opacity: 0.72;
+}
+.panel-host.on .panel-head .ttl {
+  opacity: 1;
 }
 body.dragging-panel .panel-head { cursor: grabbing; }
 
@@ -1048,6 +1155,7 @@ body.dragging-panel .panel-head { cursor: grabbing; }
   flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
+  transition: opacity var(--motion-fast) var(--e-standard);
 }
 .panel-head .ttl-icon {
   display: flex;
@@ -1138,7 +1246,8 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
 .ex-list,
 .sysfetch-container,
 .pv,
-.palette-list {
+.palette-list,
+.ai-messages-list {
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--ui-primary) 46%, var(--ui-outline)) transparent;
   scrollbar-gutter: stable;
@@ -1147,7 +1256,8 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
 .ex-list::-webkit-scrollbar,
 .sysfetch-container::-webkit-scrollbar,
 .pv::-webkit-scrollbar,
-.palette-list::-webkit-scrollbar {
+.palette-list::-webkit-scrollbar,
+.ai-messages-list::-webkit-scrollbar {
   width: 10px;
   height: 10px;
 }
@@ -1155,12 +1265,14 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
 .ex-list::-webkit-scrollbar-track,
 .sysfetch-container::-webkit-scrollbar-track,
 .pv::-webkit-scrollbar-track,
-.palette-list::-webkit-scrollbar-track { background: transparent; }
+.palette-list::-webkit-scrollbar-track,
+.ai-messages-list::-webkit-scrollbar-track { background: transparent; }
 .set-scroll::-webkit-scrollbar-thumb,
 .ex-list::-webkit-scrollbar-thumb,
 .sysfetch-container::-webkit-scrollbar-thumb,
 .pv::-webkit-scrollbar-thumb,
-.palette-list::-webkit-scrollbar-thumb {
+.palette-list::-webkit-scrollbar-thumb,
+.ai-messages-list::-webkit-scrollbar-thumb {
   min-height: 34px;
   border: 3px solid transparent;
   border-radius: var(--r-full);
@@ -1171,7 +1283,8 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
 .ex-list::-webkit-scrollbar-thumb:hover,
 .sysfetch-container::-webkit-scrollbar-thumb:hover,
 .pv::-webkit-scrollbar-thumb:hover,
-.palette-list::-webkit-scrollbar-thumb:hover {
+.palette-list::-webkit-scrollbar-thumb:hover,
+.ai-messages-list::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--ui-primary) 68%, var(--ui-outline));
   background-clip: content-box;
 }
@@ -1819,16 +1932,18 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
 .gutter-grip {
   border-radius: var(--r-full);
   background: transparent;
-  transition: background 130ms var(--e-standard), width 130ms var(--e-standard),
-    height 130ms var(--e-standard);
+  transform: scale(1);
+  transition:
+    background-color var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-emphasized);
 }
 .gutter.row .gutter-grip { width: 3px; height: 26px; }
 .gutter.col .gutter-grip { width: 26px; height: 3px; }
 
 .gutter:hover .gutter-grip { background: color-mix(in srgb, var(--ui-primary) 65%, transparent); }
 .gutter.active .gutter-grip { background: var(--ui-primary); }
-.gutter.active.row .gutter-grip { height: 52px; }
-.gutter.active.col .gutter-grip { width: 52px; }
+.gutter.active.row .gutter-grip { transform: scaleY(2); }
+.gutter.active.col .gutter-grip { transform: scaleX(2); }
 
 body.resizing-layout,
 body.resizing-layout * {
@@ -3597,6 +3712,18 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   display: flex;
   gap: 10px;
   max-width: 90%;
+  animation: ai-msg-in 180ms var(--e-decelerate) backwards;
+}
+
+@keyframes ai-msg-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }
 
 .ai-message.user {
@@ -3697,13 +3824,23 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   color: var(--ui-on-surface);
   font-size: 11px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition:
+    background-color var(--motion-fast) var(--e-standard),
+    color var(--motion-fast) var(--e-standard),
+    border-color var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-spring-soft),
+    opacity var(--motion-fast) var(--e-standard);
 }
 
 .ai-action-btn:hover {
   background: var(--ui-primary-container);
   color: var(--ui-on-primary-container);
   border-color: var(--ui-primary);
+  transform: translate3d(0, -1px, 0);
+}
+
+.ai-action-btn:active {
+  transform: scale(0.96);
 }
 
 .ai-code-pre {
@@ -3731,12 +3868,22 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   color: var(--ui-on-surface);
   border: 1px solid var(--ui-outline-variant);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition:
+    background-color var(--motion-fast) var(--e-standard),
+    color var(--motion-fast) var(--e-standard),
+    border-color var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-spring-soft);
 }
 
 .ai-quick-chip:hover {
   background: var(--ui-primary-container);
   color: var(--ui-on-primary-container);
+  border-color: color-mix(in srgb, var(--ui-primary) 55%, transparent);
+  transform: translate3d(0, -1px, 0);
+}
+
+.ai-quick-chip:active {
+  transform: scale(0.96);
 }
 
 .ai-input-bar {
@@ -3776,7 +3923,18 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: opacity 0.15s;
+  transition:
+    opacity var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-spring-soft);
+}
+
+.ai-send-btn:hover:not(:disabled) {
+  opacity: 0.92;
+  transform: translate3d(0, -1px, 0);
+}
+
+.ai-send-btn:active:not(:disabled) {
+  transform: scale(0.94);
 }
 
 .ai-send-btn:disabled {

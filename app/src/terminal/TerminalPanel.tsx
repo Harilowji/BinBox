@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { usePty } from "./usePty";
 import { useSessions } from "../store/sessions";
@@ -33,7 +33,7 @@ type Props = {
  * phải nói đúng thứ đang chạy — có nhiều panel mở cùng lúc thì đó là cách duy nhất
  * để phân biệt chúng bằng mắt.
  */
-export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
+export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
   const host = useRef<HTMLDivElement>(null);
   const scrollback = useThemeStore((s) => s.opts.terminalScrollback);
   const fontSize = useThemeStore((s) => s.opts.terminalFontSize);
@@ -468,7 +468,7 @@ export function TerminalPanel({ panelKey, shell, cwd, theme, visible }: Props) {
       />
     </div>
   );
-}
+});
 
 /**
  * Tên hiển thị của panel: lệnh đang chạy, hoặc tên shell khi rảnh.

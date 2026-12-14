@@ -1,12 +1,12 @@
 mod audio;
 mod browser;
 pub mod fs_cmd;
-mod pty;
+pub mod pty;
 mod storage;
 mod system;
 mod wallpaper;
 pub mod wallpaper_engine;
-mod watcher;
+pub mod watcher;
 mod window_cmd;
 
 use pty::session::SessionId;
@@ -49,9 +49,10 @@ async fn pty_spawn(
         let handle = app.clone();
         std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(3500));
-            let mgr = handle.state::<PtyManager>();
-            let _ = mgr.write(id, cmd.as_bytes());
-            let _ = mgr.write(id, b"\r\n");
+            if let Some(mgr) = handle.try_state::<PtyManager>() {
+                let _ = mgr.write(id, cmd.as_bytes());
+                let _ = mgr.write(id, b"\r\n");
+            }
         });
     }
 
@@ -294,10 +295,9 @@ pub fn run() {
                 }
                 tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
                     if is_main {
-                        // Đóng cửa sổ mà không dọn thì `pwsh.exe` sống tiếp (tiêu chí B4 / D4).
-                        if let Some(mgr) = window.try_state::<PtyManager>() {
-                            mgr.kill_all();
-                        }
+                        // Đóng cửa sổ chính phải dọn sạch đồng bộ toàn bộ PTY + watcher
+                        // để không sót tiến trình con (`pwsh.exe`, node/agent...) (tiêu chí B4 / D4).
+                        cleanup_app_resources(window.app_handle());
                     } else {
                         browser::forget(window.app_handle(), window.label());
                     }
@@ -366,6 +366,25 @@ pub fn run() {
             wallpaper_engine::watcher::we_set_active,
             wallpaper_engine::watcher::we_get_current
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
+                cleanup_app_resources(app_handle);
+            }
+        });
+}
+
+/// Dọn sạch toàn bộ PTY session (cả cây tiến trình con), file watcher và Wallpaper Engine watcher.
+/// Idempotent — an toàn khi gọi từ cả `CloseRequested`, `Destroyed` và `RunEvent::Exit`.
+fn cleanup_app_resources(app: &tauri::AppHandle) {
+    if let Some(mgr) = app.try_state::<PtyManager>() {
+        mgr.kill_all_sync();
+    }
+    if let Some(watcher) = app.try_state::<WatcherManager>() {
+        watcher.shutdown();
+    }
+    if let Some(we) = app.try_state::<wallpaper_engine::WeManager>() {
+        we.shutdown();
+    }
 }

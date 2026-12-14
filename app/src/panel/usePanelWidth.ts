@@ -14,14 +14,22 @@ export function usePanelWidth<T extends HTMLElement>() {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    let frame: number | null = null;
     const read = () => {
+      frame = null;
       const w = el.getBoundingClientRect().width;
       setWidth((prev) => (Math.abs(prev - w) < 0.5 ? prev : w));
     };
+    const scheduleRead = () => {
+      if (frame === null) frame = window.requestAnimationFrame(read);
+    };
     read();
-    const ro = new ResizeObserver(read);
+    const ro = new ResizeObserver(scheduleRead);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      ro.disconnect();
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
   }, []);
 
   return { ref, width };

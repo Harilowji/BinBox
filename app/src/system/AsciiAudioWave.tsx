@@ -61,7 +61,10 @@ export function AsciiAudioWave() {
     };
     tick();
     const timer = window.setInterval(tick, 90);
-    return () => window.clearInterval(timer);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
   }, []);
 
   useEffect(() => {

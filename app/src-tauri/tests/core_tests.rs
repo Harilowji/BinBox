@@ -1,5 +1,8 @@
 use app_lib::fs_cmd::{fs_list_dir, fs_read_text, fs_resolve_path, fs_stat, fs_write_text};
+use app_lib::pty::session::{utf8_safe_prefix_len, Utf8StreamSplitter};
+use app_lib::pty::PtyManager;
 use app_lib::wallpaper_engine::parser::parse_active_wallpaper;
+use app_lib::watcher::WatcherManager;
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -92,4 +95,90 @@ fn wallpaper_engine_parse_active_scene_wallpaper() {
         .ends_with("preview.jpg"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn utf8_splitter_preserves_vietnamese_emoji_and_ansi_across_chunk_boundaries() {
+    let text = "\x1b[32mXin chào Tiếng Việt ệ ă đ 🚀🔥\x1b[0m\r\n";
+    let raw = text.as_bytes();
+
+    // Feed 1 byte at a time (worst-case chunk split across every multibyte boundary)
+    let mut splitter = Utf8StreamSplitter::with_capacity(64);
+    let mut reconstructed = Vec::new();
+    for byte in raw {
+        splitter.push(std::slice::from_ref(byte));
+        if let Some(chunk) = splitter.take_safe() {
+            // Every emitted chunk must be valid UTF-8 on its own!
+            assert!(
+                std::str::from_utf8(&chunk).is_ok(),
+                "emitted chunk split a UTF-8 sequence: {chunk:?}"
+            );
+            reconstructed.extend_from_slice(&chunk);
+        }
+    }
+    if let Some(rem) = splitter.flush_all() {
+        reconstructed.extend_from_slice(&rem);
+    }
+    assert_eq!(String::from_utf8(reconstructed).unwrap(), text);
+}
+
+#[test]
+fn utf8_safe_prefix_never_stalls_on_invalid_or_overlong_bytes() {
+    // Illegal overlong lead 0xC0, surrogate prefix [0xED, 0xA0], stray continuations
+    assert_eq!(utf8_safe_prefix_len(&[0xC0]), 1);
+    assert_eq!(utf8_safe_prefix_len(&[0xED, 0xA0]), 2);
+    assert_eq!(utf8_safe_prefix_len(&[0x80, 0x80, 0x80]), 3);
+    assert_eq!(utf8_safe_prefix_len(&[b'A', 0xF0, 0x9F]), 1);
+    assert_eq!(utf8_safe_prefix_len(&[b'A', 0xF0, 0x9F, 0x9A, 0x80]), 5);
+}
+
+#[test]
+fn pty_manager_and_watcher_shutdown_are_idempotent() {
+    let mgr = PtyManager::default();
+    assert!(!mgr.is_alive(999));
+    mgr.kill(999);
+    mgr.kill_all();
+    mgr.kill_all_sync();
+
+    let watcher = WatcherManager::default();
+    watcher.shutdown();
+    watcher.shutdown();
+}
+
+#[cfg(windows)]
+#[test]
+fn process_job_terminates_assigned_child_on_drop() {
+    use app_lib::pty::session::ProcessJob;
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let job = ProcessJob::new_kill_on_close().expect("Job Object creation should succeed");
+    let mut child = Command::new("cmd.exe")
+        .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .expect("spawn cmd.exe failed");
+
+    assert!(job.assign_pid(child.id()), "assigning child PID to Job Object must succeed");
+    drop(job);
+
+    // Child should be terminated almost immediately by the Job Object
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut exited = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(exited, "child process assigned to ProcessJob was not terminated on drop");
 }

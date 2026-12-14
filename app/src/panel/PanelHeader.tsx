@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   ChevronLeft,
@@ -68,7 +68,7 @@ const ICON = 12;
  * Panel co nhỏ thì nút dồn vào menu tràn `⋯`; bản cũ để chúng bị đẩy tràn ra ngoài
  * `overflow:hidden` và biến mất không dấu vết.
  */
-export function PanelHeader({ panelKey, kind, icon, title, subtitle, chips, actions = [] }: Props) {
+export const PanelHeader = memo(function PanelHeader({ panelKey, kind, icon, title, subtitle, chips, actions = [] }: Props) {
   const { ref, width } = usePanelWidth<HTMLDivElement>();
   const dragProps = usePanelDrag(panelKey);
   const handleDragProps = usePanelDrag(panelKey, true);
@@ -286,4 +286,4 @@ export function PanelHeader({ panelKey, kind, icon, title, subtitle, chips, acti
       </div>
     </div>
   );
-}
+});

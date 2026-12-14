@@ -244,6 +244,19 @@ export function NativeBrowserSurface({
     };
 
     const start = async () => {
+      const registerUnlisten = (fn: () => void) => {
+        if (!ownsLease()) {
+          try {
+            fn();
+          } catch {
+            /* ignore cleanup on disposed window */
+          }
+          return false;
+        }
+        unlisteners.push(fn);
+        return true;
+      };
+
       try {
         await refreshWindowGeometry();
         if (!ownsLease()) return;
@@ -281,24 +294,32 @@ export function NativeBrowserSurface({
             if (ownsLease()) errorRef.current(String(error));
           });
         });
-        unlisteners.push(offCreated);
+        if (!registerUnlisten(offCreated)) return;
 
         const offError = await nextWindow.once<unknown>("tauri://error", (event) => {
           if (ownsLease()) errorRef.current(String(event.payload));
         });
-        unlisteners.push(offError);
+        if (!registerUnlisten(offError)) return;
 
         const [offMoved, offResized, offScale, offFocus] = await Promise.all([
-          mainWindow.onMoved(() => void refreshWindowGeometry()),
-          mainWindow.onResized(() => void refreshWindowGeometry()),
-          mainWindow.onScaleChanged(() => void refreshWindowGeometry()),
+          mainWindow.onMoved(() => {
+            if (ownsLease()) void refreshWindowGeometry();
+          }),
+          mainWindow.onResized(() => {
+            if (ownsLease()) void refreshWindowGeometry();
+          }),
+          mainWindow.onScaleChanged(() => {
+            if (ownsLease()) void refreshWindowGeometry();
+          }),
           // Không bao giờ gọi `setFocus()` ở chiều ngược lại: overlay giành lại focus sẽ
           // cướp con trỏ khỏi thanh địa chỉ ngay khi người dùng vừa bấm vào nó.
           nextWindow.onFocusChanged(({ payload: focused }) => {
             if (focused && ownsLease()) focusRef.current();
           }),
         ]);
-        unlisteners.push(offMoved, offResized, offScale, offFocus);
+        for (const fn of [offMoved, offResized, offScale, offFocus]) {
+          registerUnlisten(fn);
+        }
       } catch (error) {
         if (ownsLease()) errorRef.current(String(error));
       }

@@ -1,8 +1,8 @@
 import { useEffect, useRef } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { useBackgroundStore, type WeWallpaperInfo } from "../store/settings";
 import { setCustomWallpaper } from "../theme/useTheme";
+import { safeListen } from "../utils/safeListen";
 
 export function BackgroundLayer() {
   const {
@@ -19,8 +19,8 @@ export function BackgroundLayer() {
   // 1. Quản lý vòng đời (Conditional Lifecycle) của backend Wallpaper Engine
   useEffect(() => {
     let cancelled = false;
-    let unlistenPalette: (() => void) | null = null;
-    let unlistenChange: (() => void) | null = null;
+    let disposePalette: (() => void) | null = null;
+    let disposeChange: (() => void) | null = null;
 
     if (mode === "wallpaper_engine") {
       // Bật tiến trình giám sát native trong Rust
@@ -58,8 +58,8 @@ export function BackgroundLayer() {
           setWeError(String(err));
         });
 
-      // Lắng nghe sự kiện cập nhật từ Rust notify watcher
-      listen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
+      // Lắng nghe sự kiện cập nhật từ Rust notify watcher (race-free)
+      disposePalette = safeListen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
         if (cancelled) return;
         const info = event.payload;
         setWeInfo(info);
@@ -70,24 +70,12 @@ export function BackgroundLayer() {
             void setCustomWallpaper(thumb);
           }
         }
-      }).then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenPalette = fn;
-        }
       });
 
-      listen<WeWallpaperInfo>("wallpaper-engine:changed", (event) => {
+      disposeChange = safeListen<WeWallpaperInfo>("wallpaper-engine:changed", (event) => {
         if (cancelled) return;
         setWeInfo(event.payload);
         setWeConnected(true);
-      }).then((fn) => {
-        if (cancelled) {
-          fn();
-        } else {
-          unlistenChange = fn;
-        }
       });
     } else {
       // Hủy tiến trình giám sát trong Rust ngay lập tức để duy trì 0.0% CPU
@@ -96,8 +84,11 @@ export function BackgroundLayer() {
 
     return () => {
       cancelled = true;
-      unlistenPalette?.();
-      unlistenChange?.();
+      disposePalette?.();
+      disposeChange?.();
+      if (mode === "wallpaper_engine") {
+        invoke("we_set_active", { active: false }).catch(() => {});
+      }
     };
   }, [mode, setWeInfo, setWeConnected, setWeError]);
 
@@ -117,14 +108,17 @@ export function BackgroundLayer() {
 
     let cancelled = false;
     const handleFocus = () => {
+      if (cancelled) return;
       videoRef.current?.play().catch(() => {});
     };
 
     const handleBlur = () => {
+      if (cancelled) return;
       videoRef.current?.pause();
     };
 
     const handleVisibility = () => {
+      if (cancelled) return;
       if (document.hidden) {
         videoRef.current?.pause();
       } else {
@@ -136,31 +130,16 @@ export function BackgroundLayer() {
     window.addEventListener("blur", handleBlur);
     document.addEventListener("visibilitychange", handleVisibility);
 
-    let unlistenFocus: (() => void) | null = null;
-    let unlistenBlur: (() => void) | null = null;
-
-    listen("tauri://focus", handleFocus).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlistenFocus = fn;
-      }
-    });
-    listen("tauri://blur", handleBlur).then((fn) => {
-      if (cancelled) {
-        fn();
-      } else {
-        unlistenBlur = fn;
-      }
-    });
+    const disposeFocus = safeListen("tauri://focus", handleFocus);
+    const disposeBlur = safeListen("tauri://blur", handleBlur);
 
     return () => {
       cancelled = true;
       window.removeEventListener("focus", handleFocus);
       window.removeEventListener("blur", handleBlur);
       document.removeEventListener("visibilitychange", handleVisibility);
-      unlistenFocus?.();
-      unlistenBlur?.();
+      disposeFocus();
+      disposeBlur();
     };
   }, [mode, weInfo?.is_video]);
 
