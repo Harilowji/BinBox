@@ -524,18 +524,13 @@ mod imp {
                 continue;
             }
             let r = hole.radius.clamp(0, hole.w.min(hole.h) / 2);
+            let right = hole.x.saturating_add(hole.w);
+            let bottom = hole.y.saturating_add(hole.h);
             let cut = unsafe {
                 if r > 0 {
-                    CreateRoundRectRgn(
-                        hole.x,
-                        hole.y,
-                        hole.x + hole.w,
-                        hole.y + hole.h,
-                        2 * r,
-                        2 * r,
-                    )
+                    CreateRoundRectRgn(hole.x, hole.y, right, bottom, 2 * r, 2 * r)
                 } else {
-                    CreateRectRgn(hole.x, hole.y, hole.x + hole.w, hole.y + hole.h)
+                    CreateRectRgn(hole.x, hole.y, right, bottom)
                 }
             };
             if cut.is_invalid() {
@@ -547,8 +542,11 @@ mod imp {
             let _ = unsafe { DeleteObject(HRGN::from(cut).into()) };
         }
 
-        // SetWindowRgn nhận quyền sở hữu region; không được xoá nó sau lời gọi này.
-        unsafe { SetWindowRgn(hwnd, Some(base), true) };
+        // SetWindowRgn nhận quyền sở hữu region khi thành công (khác 0). Nếu thất bại (0),
+        // caller phải tự DeleteObject để không rò rỉ GDI handle.
+        if unsafe { SetWindowRgn(hwnd, Some(base), true) } == 0 {
+            let _ = unsafe { DeleteObject(HRGN::from(base).into()) };
+        }
         Ok(())
     }
 

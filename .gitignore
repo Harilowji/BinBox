@@ -17,8 +17,14 @@ dist-ssr/
 
 # Environment and Local files
 *.local
-.env*.local
 .env
+.env.*
+!.env.example
+*.key
+*.key.pub
+*.pem
+*.p12
+*.pfx
 
 # Logs
 logs/

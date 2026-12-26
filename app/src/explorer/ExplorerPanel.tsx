@@ -101,9 +101,19 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   const openPreview = useSessions((s) => s.openPreview);
   const split = useSessions((s) => s.split);
   const { menu, openMenu, closeMenu } = useContextMenu();
+  const mountedRef = useRef(true);
+  const loadRequestIdRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const load = useCallback(
     async (target?: string, includeHidden = showHidden): Promise<boolean> => {
+      const reqId = ++loadRequestIdRef.current;
       setLoading(true);
       setError(null);
       try {
@@ -111,17 +121,22 @@ export function ExplorerPanel({ panelKey, path }: Props) {
           path: target ?? null,
           showHidden: includeHidden,
         });
+        if (!mountedRef.current || reqId !== loadRequestIdRef.current) return false;
         setListing(res);
+        setBrokenThumbs((prev) => (prev.size > 0 ? new Set() : prev));
         setLocationDraft(res.path);
         setFilter("");
         // Ghi lại vào store để đổi workspace / mở lại app vẫn đúng thư mục.
         if (res.path !== path) updatePanel(panelKey, { path: res.path });
         return true;
       } catch (reason) {
+        if (!mountedRef.current || reqId !== loadRequestIdRef.current) return false;
         setError(String(reason));
         return false;
       } finally {
-        setLoading(false);
+        if (mountedRef.current && reqId === loadRequestIdRef.current) {
+          setLoading(false);
+        }
       }
     },
     [panelKey, path, showHidden, updatePanel],
@@ -134,9 +149,17 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   }, []);
 
   useEffect(() => {
+    let alive = true;
     invoke<DriveInfo[]>("fs_list_drives")
-      .then(setDrives)
-      .catch(() => setDrives([]));
+      .then((list) => {
+        if (alive) setDrives(list);
+      })
+      .catch(() => {
+        if (alive) setDrives([]);
+      });
+    return () => {
+      alive = false;
+    };
   }, []);
 
   /** Điều hướng có ghi lịch sử — dùng cho click thư mục/breadcrumb, không dùng cho back/forward. */

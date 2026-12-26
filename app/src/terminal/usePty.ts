@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, Channel } from "@tauri-apps/api/core";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -648,7 +648,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     if (termRef.current && opts.cursorStyle) termRef.current.options.cursorStyle = opts.cursorStyle;
   }, [opts.cursorStyle]);
 
-  const copyLastOutput = () => {
+  const copyLastOutput = useCallback(() => {
     if (!trackerRef.current) return;
     const all = trackerRef.current.getBlocks();
     if (all.length > 0) {
@@ -656,10 +656,11 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       const text = trackerRef.current.getBlockOutput(last);
       writeClipboardText(text).catch(() => {});
     }
-  };
+  }, []);
 
-  const jumpPrev = () => trackerRef.current?.jumpToPreviousCommand();
-  const jumpNext = () => trackerRef.current?.jumpToNextCommand();
+  const jumpPrev = useCallback(() => trackerRef.current?.jumpToPreviousCommand(), []);
+  const jumpNext = useCallback(() => trackerRef.current?.jumpToNextCommand(), []);
+  const sendBytes = useCallback((bytes: number[]) => sendBytesRef.current(bytes), []);
 
   return {
     sessionId,
@@ -672,6 +673,6 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     copyLastOutput,
     jumpPrev,
     jumpNext,
-    sendBytes: (bytes: number[]) => sendBytesRef.current(bytes),
+    sendBytes,
   };
 }

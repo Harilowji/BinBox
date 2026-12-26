@@ -4,11 +4,11 @@ import { invoke } from "@tauri-apps/api/core";
 function safeMarkdownHref(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith("#") || trimmed.startsWith("/")) return trimmed;
+  if (trimmed.startsWith("#")) return trimmed;
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:"
-      ? trimmed
+      ? parsed.href
       : null;
   } catch {
     return null;
@@ -208,9 +208,11 @@ function renderInline(text: string): React.ReactNode[] {
             onClick={(e) => {
               if (!safeHref.startsWith("#")) {
                 e.preventDefault();
-                invoke("fs_open_external", { path: safeHref }).catch(() => {
+                if ("__TAURI_INTERNALS__" in window) {
+                  invoke("fs_open_external", { path: safeHref }).catch(() => {});
+                } else {
                   window.open(safeHref, "_blank", "noopener,noreferrer");
-                });
+                }
               }
             }}
           >

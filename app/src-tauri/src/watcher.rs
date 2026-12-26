@@ -10,24 +10,41 @@ pub struct FileChangedPayload {
     pub path: String,
 }
 
+#[derive(Default)]
+struct WatcherInner {
+    watcher: Option<RecommendedWatcher>,
+    watched_paths: HashMap<PathBuf, usize>,
+}
+
 pub struct WatcherManager {
-    watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
-    watched_paths: Arc<Mutex<HashMap<PathBuf, usize>>>,
+    inner: Arc<Mutex<WatcherInner>>,
 }
 
 impl Default for WatcherManager {
     fn default() -> Self {
         Self {
-            watcher: Arc::new(Mutex::new(None)),
-            watched_paths: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(Mutex::new(WatcherInner::default())),
         }
     }
 }
 
+fn normalize_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let unified = stripped.replace('/', "\\");
+    #[cfg(target_os = "windows")]
+    {
+        unified.to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        unified
+    }
+}
+
 impl WatcherManager {
-    fn ensure_watcher(&self, app: AppHandle) -> Result<(), String> {
-        let mut w_lock = self.watcher.lock().map_err(|e| e.to_string())?;
-        if w_lock.is_none() {
+    fn ensure_watcher_locked(inner: &mut WatcherInner, app: AppHandle) -> Result<(), String> {
+        if inner.watcher.is_none() {
             let app_clone = app.clone();
             let watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
                 if let Ok(event) = res {
@@ -35,10 +52,14 @@ impl WatcherManager {
                         EventKind::Modify(_) | EventKind::Create(_) => {
                             for path in event.paths {
                                 let path_str = path.to_string_lossy().to_string();
-                                let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str).to_string();
-                                let _ = app_clone.emit("preview:file-changed", FileChangedPayload {
-                                    path: clean,
-                                });
+                                let clean = path_str
+                                    .strip_prefix(r"\\?\")
+                                    .unwrap_or(&path_str)
+                                    .to_string();
+                                let _ = app_clone.emit(
+                                    "preview:file-changed",
+                                    FileChangedPayload { path: clean },
+                                );
                             }
                         }
                         _ => {}
@@ -47,58 +68,70 @@ impl WatcherManager {
             })
             .map_err(|e| e.to_string())?;
 
-            *w_lock = Some(watcher);
+            inner.watcher = Some(watcher);
         }
         Ok(())
     }
 
     pub fn watch(&self, app: AppHandle, path: &str) -> Result<(), String> {
-        self.ensure_watcher(app)?;
         let p = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_watcher_locked(&mut inner, app)?;
 
-        let mut paths = self.watched_paths.lock().map_err(|e| e.to_string())?;
-        if let Some(references) = paths.get_mut(&p) {
+        if let Some(references) = inner.watched_paths.get_mut(&p) {
             *references += 1;
             return Ok(());
         }
 
-        let mut w_lock = self.watcher.lock().map_err(|e| e.to_string())?;
-        if let Some(ref mut watcher) = *w_lock {
+        if let Some(ref mut watcher) = inner.watcher {
             watcher
                 .watch(&p, RecursiveMode::NonRecursive)
                 .map_err(|e| e.to_string())?;
-            paths.insert(p, 1);
+            inner.watched_paths.insert(p, 1);
         }
         Ok(())
     }
 
+    /// Unwatch a file by path, safely cleaning up reference counts even if the file was
+    /// deleted from disk before `unwatch_file` ran (when `canonicalize()` would fail).
     pub fn unwatch(&self, path: &str) -> Result<(), String> {
-        let Ok(p) = Path::new(path).canonicalize() else {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let resolved = match Path::new(path).canonicalize() {
+            Ok(canon) => Some(canon),
+            Err(_) => {
+                let target_key = normalize_path_key(Path::new(path));
+                inner
+                    .watched_paths
+                    .keys()
+                    .find(|existing| normalize_path_key(existing) == target_key)
+                    .cloned()
+            }
+        };
+
+        let Some(p) = resolved else {
             return Ok(());
         };
 
-        let mut paths = self.watched_paths.lock().map_err(|e| e.to_string())?;
-        let should_unwatch = match paths.get_mut(&p) {
+        let should_unwatch = match inner.watched_paths.get_mut(&p) {
             Some(references) if *references > 1 => {
                 *references -= 1;
                 false
             }
             Some(_) => {
-                paths.remove(&p);
+                inner.watched_paths.remove(&p);
                 true
             }
             None => false,
         };
-        let no_paths_left = paths.is_empty();
+        let no_paths_left = inner.watched_paths.is_empty();
         if should_unwatch {
-            let mut w_lock = self.watcher.lock().map_err(|e| e.to_string())?;
-            if let Some(ref mut watcher) = *w_lock {
+            if let Some(ref mut watcher) = inner.watcher {
                 let _ = watcher.unwatch(&p);
             }
             // notify owns an OS watcher thread. Drop it after the final preview closes;
-            // ensure_watcher recreates it transparently the next time a file is opened.
+            // ensure_watcher_locked recreates it transparently the next time a file is opened.
             if no_paths_left {
-                *w_lock = None;
+                inner.watcher = None;
             }
         }
         Ok(())
@@ -106,11 +139,20 @@ impl WatcherManager {
 
     /// Giải phóng OS watcher thread sạch sẽ khi thoát ứng dụng.
     pub fn shutdown(&self) {
-        let mut paths = self.watched_paths.lock().unwrap_or_else(|e| e.into_inner());
-        paths.clear();
-        drop(paths);
-        let mut w_lock = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
-        *w_lock = None;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.watched_paths.clear();
+        inner.watcher = None;
+    }
+
+    #[cfg(test)]
+    fn watch_raw_for_test(&self, path: PathBuf) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *inner.watched_paths.entry(path).or_insert(0) += 1;
+    }
+
+    pub fn watched_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.watched_paths.len()
     }
 }
 
@@ -129,4 +171,44 @@ pub fn unwatch_file(
     path: String,
 ) -> Result<(), String> {
     state.unwatch(&path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn unwatch_cleans_up_entry_even_after_watched_file_is_deleted() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("binbox_watcher_test_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ephemeral.md");
+        fs::write(&file, "temp").unwrap();
+        let canon = file.canonicalize().unwrap();
+
+        let mgr = WatcherManager::default();
+        mgr.watch_raw_for_test(canon.clone());
+        mgr.watch_raw_for_test(canon);
+        assert_eq!(mgr.watched_count(), 1);
+
+        // Delete the file before unwatch runs (so canonicalize() fails)
+        fs::remove_file(&file).unwrap();
+
+        mgr.unwatch(&file.to_string_lossy()).unwrap();
+        assert_eq!(mgr.watched_count(), 1, "refcount should decrement from 2 to 1");
+
+        mgr.unwatch(&file.to_string_lossy()).unwrap();
+        assert_eq!(
+            mgr.watched_count(),
+            0,
+            "final unwatch must remove deleted file entry instead of leaking watcher"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

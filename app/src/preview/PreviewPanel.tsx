@@ -35,6 +35,8 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
   const mountedRef = useRef(true);
+  const currentPathRef = useRef(path);
+  currentPathRef.current = path;
   const saveStatusTimerRef = useRef<number | null>(null);
   const focusTimerRef = useRef<number | null>(null);
 
@@ -131,11 +133,13 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
 
   const handleSave = useCallback(() => {
     if (saveStatus === "saving") return;
+    const savePath = path;
+    const saveContent = editContent;
     setSaveStatus("saving");
-    invoke("fs_write_text", { path, content: editContent })
+    invoke("fs_write_text", { path: savePath, content: saveContent })
       .then(() => {
-        if (!mountedRef.current) return;
-        setContent(editContent);
+        if (!mountedRef.current || currentPathRef.current !== savePath) return;
+        setContent(saveContent);
         setIsDirty(false);
         setSaveStatus("saved");
         if (saveStatusTimerRef.current !== null) window.clearTimeout(saveStatusTimerRef.current);
@@ -146,7 +150,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
       })
       .catch((err) => {
         console.error("Save error:", err);
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || currentPathRef.current !== savePath) return;
         setSaveStatus("error");
         if (saveStatusTimerRef.current !== null) window.clearTimeout(saveStatusTimerRef.current);
         saveStatusTimerRef.current = window.setTimeout(() => {
@@ -179,6 +183,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
       setEditContent(next);
       setIsDirty(next !== content);
       requestAnimationFrame(() => {
+        if (!mountedRef.current || !el.isConnected) return;
         el.selectionStart = el.selectionEnd = start + 2;
       });
     }

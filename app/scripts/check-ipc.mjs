@@ -92,12 +92,18 @@ const wave = read("src/system/AsciiAudioWave.tsx");
 const tiles = read("src/layout/Tiles.tsx");
 const terminalPanel = read("src/terminal/TerminalPanel.tsx");
 const themeHook = read("src/theme/useTheme.ts");
+const explorer = read("src/explorer/ExplorerPanel.tsx");
+const markdown = read("src/preview/MarkdownPreview.tsx");
+const hero = read("src/layout/HeroGlassDashboard.tsx");
 
 assert.match(app, /safeSubscribe\([\s\S]*?onDragDropEvent/s, "App drag-drop listener must guard against unmount before Promise resolves");
 assert.match(nativeSurface, /const registerUnlisten\s*=/, "NativeBrowserSurface must guard async window listeners against early unmount");
 assert.match(nativeBridge, /subscribers\.size === 0/, "subscribeNativeState must release global listener when last web panel closes");
 assert.match(bg, /we_set_active.*active:\s*false/, "BackgroundLayer must deactivate Wallpaper Engine watcher on cleanup/switch");
 assert.match(preview, /saveStatusTimerRef/, "PreviewPanel must clear save status timers on unmount");
+assert.match(preview, /currentPathRef\.current !== savePath/, "PreviewPanel must ignore stale save completions after path switch");
+assert.match(explorer, /loadRequestIdRef/, "ExplorerPanel must discard out-of-order fs_list_dir responses");
+assert.match(markdown, /__TAURI_INTERNALS__/, "MarkdownPreview must not bypass fs_open_external rejection via window.open in desktop mode");
 assert.match(ai, /abortControllerRef/, "AiPanel must abort in-flight LLM requests on unmount");
 assert.match(osc, /public dispose\(\)/, "Osc133Tracker must expose dispose() for its OSC handler");
 assert.match(wave, /alive = false;/, "AsciiAudioWave must cancel in-flight audio polls on unmount");
@@ -106,5 +112,7 @@ assert.match(tiles, /resizing-layout/, "PanelHost FLIP must be disabled while dr
 assert.match(terminalPanel, /memo\(function TerminalPanel/, "TerminalPanel must be memoized");
 assert.match(themeHook, /useMemo\(\s*\(\) => xtermTheme\(/, "useTheme must memoize xterm theme object to avoid WebGL repaints on layout renders");
 assert.match(pty, /lastSentCols/, "usePty must skip redundant pty_resize IPC calls when cols/rows did not change");
+assert.match(pty, /const sendBytes = useCallback\(/, "usePty must memoize sendBytes to avoid terminal listener churn");
+assert.doesNotMatch(hero, /C:\\\\Users\\\\Shadow|01_My_GitHub_Repos/, "HeroGlassDashboard must not ship hardcoded personal machine paths");
 
 console.log("PASS: IPC listener race guards, cleanup lifecycle, and tiling re-render isolation are verified.");

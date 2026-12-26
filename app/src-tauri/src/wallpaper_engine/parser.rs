@@ -1,7 +1,63 @@
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+/// Upper bound for extracted PKGV video entries so malformed archives cannot fill disk.
+const MAX_PKG_VIDEO_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Resolve a relative path from untrusted `project.json` strictly within `base_dir`.
+/// Rejects UNC paths, absolute/drive paths, `..` traversal, and symlink escapes.
+fn resolve_contained_path(base_dir: &Path, raw_rel: &str) -> Option<PathBuf> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+
+    let normalized = trimmed.replace('\\', "/");
+    let rel_path = Path::new(&normalized);
+    if rel_path.is_absolute() {
+        return None;
+    }
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+
+    let candidate = base_dir.join(rel_path);
+    if !candidate.is_file() {
+        return None;
+    }
+    let canon_base = base_dir.canonicalize().ok()?;
+    let canon_target = candidate.canonicalize().ok()?;
+    canon_target.starts_with(&canon_base).then_some(canon_target)
+}
+
+fn sanitize_pkg_filename(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let collapsed = cleaned.replace("..", "_");
+    let trimmed = collapsed.trim_matches(|c: char| c == '.' || c == '_');
+    if trimmed.is_empty() {
+        "entry.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct WeWallpaperInfo {
@@ -230,6 +286,14 @@ pub fn resolve_wallpaper_target(
     target_path: &Path,
     cache_dir: &Path,
 ) -> Result<WeWallpaperInfo, String> {
+    resolve_wallpaper_target_inner(target_path, cache_dir, true)
+}
+
+fn resolve_wallpaper_target_inner(
+    target_path: &Path,
+    cache_dir: &Path,
+    allow_project_json: bool,
+) -> Result<WeWallpaperInfo, String> {
     let parent_dir = target_path.parent().unwrap_or(target_path);
     let title = read_project_title(parent_dir).or_else(|| {
         target_path
@@ -283,8 +347,13 @@ pub fn resolve_wallpaper_target(
         });
     }
 
-    // 5. Nếu file là `project.json`
-    if target_path.file_name().and_then(|n| n.to_str()) == Some("project.json") {
+    // 5. Nếu file là `project.json` (chặn đệ quy vòng khi project.json tự trỏ vào chính nó)
+    if allow_project_json
+        && target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("project.json"))
+    {
         return parse_project_json_target(target_path, cache_dir);
     }
 
@@ -322,6 +391,7 @@ pub fn parse_pkg_wallpaper(
     let mut reader = BufReader::new(file);
 
     let (version, entries, data_start) = parse_pkg_header(&mut reader)?;
+    let pkg_hash = hash_path(pkg_path);
 
     // 1. Kiểm tra xem bên trong package có file video (.mp4/.webm) không
     let video_entry = entries.iter().find(|e| {
@@ -330,8 +400,8 @@ pub fn parse_pkg_wallpaper(
     });
 
     if let Some(entry) = video_entry {
-        let safe_name = entry.name.replace(['/', '\\'], "_");
-        let out_path = cache_dir.join(format!("pkg_extracted_{safe_name}"));
+        let safe_name = sanitize_pkg_filename(&entry.name);
+        let out_path = cache_dir.join(format!("pkg_{pkg_hash}_{safe_name}"));
         if !out_path.is_file() {
             let _ = std::fs::create_dir_all(cache_dir);
             extract_pkg_entry(&mut reader, data_start, entry, &out_path)?;
@@ -347,7 +417,6 @@ pub fn parse_pkg_wallpaper(
     }
 
     // 2. Trích xuất Texture HD/4K từ file .tex/.png/.jpg lớn nhất bên trong .pkg (WESyncServer.js logic)
-    let pkg_hash = hash_path(pkg_path);
     let largest_tex = entries
         .iter()
         .filter(|e| {
@@ -471,16 +540,41 @@ pub fn extract_pkg_entry<R: Read + Seek>(
     entry: &PkgEntry,
     out_path: &Path,
 ) -> Result<(), String> {
+    if entry.size as u64 > MAX_PKG_VIDEO_BYTES {
+        return Err(format!(
+            "PKGV entry exceeds maximum extraction size ({} bytes)",
+            entry.size
+        ));
+    }
+    let start_pos = data_start
+        .checked_add(entry.offset as u64)
+        .ok_or_else(|| "PKGV entry offset overflow".to_string())?;
     reader
-        .seek(SeekFrom::Start(data_start + entry.offset as u64))
+        .seek(SeekFrom::Start(start_pos))
         .map_err(|e| format!("Failed to seek to entry data: {e}"))?;
 
-    let mut out_file = File::create(out_path)
-        .map_err(|e| format!("Failed to create extracted file {}: {e}", out_path.display()))?;
+    let tmp_path = out_path.with_extension(format!("part.{}", std::process::id()));
+    let copy_res = (|| -> Result<(), String> {
+        let mut out_file = File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create temp extracted file {}: {e}", tmp_path.display()))?;
+        let mut take_reader = reader.take(entry.size as u64);
+        let copied = std::io::copy(&mut take_reader, &mut out_file)
+            .map_err(|e| format!("Failed to copy entry bytes: {e}"))?;
+        if copied != entry.size as u64 {
+            return Err(format!(
+                "Truncated PKGV entry: expected {} bytes, read {copied}",
+                entry.size
+            ));
+        }
+        drop(out_file);
+        std::fs::rename(&tmp_path, out_path)
+            .map_err(|e| format!("Failed to finalize extracted file {}: {e}", out_path.display()))
+    })();
 
-    let mut take_reader = reader.take(entry.size as u64);
-    std::io::copy(&mut take_reader, &mut out_file)
-        .map_err(|e| format!("Failed to copy entry bytes: {e}"))?;
+    if let Err(err) = copy_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
 
     Ok(())
 }
@@ -522,8 +616,7 @@ fn find_companion_thumbnail(dir: &Path) -> Option<String> {
         if let Ok(content) = std::fs::read_to_string(&p_json) {
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(prev) = parsed.get("preview").and_then(|p| p.as_str()) {
-                    let custom_p = dir.join(prev);
-                    if custom_p.is_file() {
+                    if let Some(custom_p) = resolve_contained_path(dir, prev) {
                         return Some(custom_p.to_string_lossy().to_string());
                     }
                 }
@@ -551,9 +644,8 @@ fn parse_project_json_target(
         .map(|s| s.to_string());
 
     if let Some(file_rel) = parsed.get("file").and_then(|f| f.as_str()) {
-        let target = parent_dir.join(file_rel);
-        if target.is_file() {
-            return resolve_wallpaper_target(&target, cache_dir);
+        if let Some(target) = resolve_contained_path(parent_dir, file_rel) {
+            return resolve_wallpaper_target_inner(&target, cache_dir, false);
         }
     }
 
@@ -637,6 +729,52 @@ mod tests {
         assert_eq!(info.wallpaper_type, "scene");
         assert!(!info.is_video);
         assert!(info.thumbnail_path.as_deref().unwrap_or("").ends_with("preview.jpg"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_project_json_blocks_self_recursion_and_path_traversal() {
+        let dir = temp_we_dir("traversal");
+        let wp_dir = dir.join("workshop_item");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&wp_dir).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        // File sitting outside the wallpaper directory that traversal tries to reach
+        let outside_img = dir.join("secret.png");
+        fs::write(&outside_img, b"png-outside").unwrap();
+
+        // Case 1: Self-referencing project.json must not recurse infinitely
+        let self_proj = wp_dir.join("project.json");
+        fs::write(&self_proj, r#"{"title":"Loop","file":"project.json"}"#).unwrap();
+        let loop_info = resolve_wallpaper_target(&self_proj, &cache).unwrap();
+        assert_eq!(loop_info.title.as_deref(), Some("Loop"));
+
+        // Case 2: Traversal in both `file` and `preview` must be rejected
+        fs::write(
+            &self_proj,
+            r#"{"title":"Escape","file":"../secret.png","preview":"../secret.png"}"#,
+        )
+        .unwrap();
+        let esc_info = resolve_wallpaper_target(&self_proj, &cache).unwrap();
+        assert!(
+            !esc_info.media_path.contains("secret.png"),
+            "traversal target leaked into media_path: {}",
+            esc_info.media_path
+        );
+        assert!(
+            esc_info.thumbnail_path.is_none(),
+            "traversal preview leaked: {:?}",
+            esc_info.thumbnail_path
+        );
+
+        // Case 3: Absolute & UNC paths in `preview` / `file` must be rejected
+        assert!(resolve_contained_path(&wp_dir, &outside_img.to_string_lossy()).is_none());
+        assert!(resolve_contained_path(&wp_dir, r"\\attacker\share\preview.png").is_none());
+
+        // Case 4: PKGV filename sanitization neutralizes traversal & colons
+        assert_eq!(sanitize_pkg_filename("../../evil:video.mp4"), "evil_video.mp4");
 
         let _ = fs::remove_dir_all(&dir);
     }

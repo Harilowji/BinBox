@@ -10,11 +10,38 @@ static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https", "mailto"];
 const BLOCKED_WINDOWS_EXTENSIONS: &[&str] = &[
-    "exe", "bat", "cmd", "com", "msi", "ps1", "vbs", "js", "lnk", "scr", "hta",
+    "exe",
+    "bat",
+    "cmd",
+    "com",
+    "msi",
+    "msp",
+    "msc",
+    "ps1",
+    "psm1",
+    "psd1",
+    "vbs",
+    "vbe",
+    "js",
+    "jse",
+    "wsf",
+    "wsh",
+    "lnk",
+    "url",
+    "pif",
+    "cpl",
+    "reg",
+    "inf",
+    "jar",
+    "scr",
+    "hta",
+    "appref-ms",
+    "dll",
+    "ocx",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
-enum ExternalTarget {
+pub enum ExternalTarget {
     Url(String),
     LocalPath(String),
 }
@@ -41,10 +68,19 @@ fn is_unc_path(s: &str) -> bool {
     upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\??\UNC\")
 }
 
-fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
+fn has_ntfs_ads_colon(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let start = if is_windows_drive_path(path) { 2 } else { 0 };
+    bytes[start..].contains(&b':')
+}
+
+pub fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Empty path or URL".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Blocked control characters in target".to_string());
     }
 
     if is_unc_path(trimmed) {
@@ -61,7 +97,12 @@ fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
         }
     }
 
-    let normalized = trimmed.trim_end_matches('.');
+    if has_ntfs_ads_colon(trimmed) {
+        return Err(format!("Blocked NTFS alternate data stream path: {trimmed}"));
+    }
+
+    // Windows strips trailing dots and whitespace when resolving paths.
+    let normalized = trimmed.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
     if let Some(ext) = Path::new(normalized)
         .extension()
         .and_then(|e| e.to_str())
@@ -73,6 +114,26 @@ fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
     }
 
     Ok(ExternalTarget::LocalPath(trimmed.to_string()))
+}
+
+pub fn validate_reveal_target(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Blocked control characters in path".to_string());
+    }
+    if is_unc_path(trimmed) {
+        return Err(format!("Blocked UNC path: {trimmed}"));
+    }
+    if !is_windows_drive_path(trimmed) && tauri::Url::parse(trimmed).is_ok() {
+        return Err("Cannot reveal URL in File Explorer".to_string());
+    }
+    if has_ntfs_ads_colon(trimmed) {
+        return Err(format!("Blocked NTFS alternate data stream path: {trimmed}"));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(windows)]
@@ -215,8 +276,9 @@ pub fn fs_open_external(app: tauri::AppHandle, path: String) -> Result<(), Strin
 #[tauri::command]
 pub fn fs_reveal(app: tauri::AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
+    let safe_path = validate_reveal_target(&path)?;
     app.opener()
-        .reveal_item_in_dir(path)
+        .reveal_item_in_dir(safe_path)
         .map_err(|e| e.to_string())
 }
 
@@ -597,16 +659,28 @@ mod tests {
             r"C:\Tools\setup.msi",
             r"C:\Tools\deploy.ps1",
             r"C:\Tools\macro.vbs",
+            r"C:\Tools\macro.vbe",
             r"C:\Tools\payload.js",
+            r"C:\Tools\payload.jse",
+            r"C:\Tools\runner.wsf",
+            r"C:\Tools\link.url",
             r"C:\Tools\shortcut.lnk",
             r"C:\Tools\screen.scr",
             r"C:\Tools\evil.hta",
             r"C:\Tools\sneaky.exe.",
+            "C:\\Tools\\sneaky.exe . ",
+            r"C:\Tools\sneaky.exe::$DATA",
+            r"C:\Tools\note.txt:evil.exe",
         ] {
             assert!(
                 validate_external_target(exec).is_err(),
-                "expected executable to be blocked: {exec}"
+                "expected executable or ADS to be blocked: {exec}"
             );
         }
+
+        assert!(validate_reveal_target(r"C:\Users\Shadow\notes.md").is_ok());
+        assert!(validate_reveal_target(r"\\server\share\notes.md").is_err());
+        assert!(validate_reveal_target("https://example.com").is_err());
+        assert!(validate_reveal_target(r"C:\Users\Shadow\notes.md:stream").is_err());
     }
 }

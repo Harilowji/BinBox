@@ -1,8 +1,13 @@
-use app_lib::fs_cmd::{fs_list_dir, fs_read_text, fs_resolve_path, fs_stat, fs_write_text};
+use app_lib::fs_cmd::{
+    fs_list_dir, fs_read_text, fs_resolve_path, fs_stat, fs_write_text, validate_external_target,
+    validate_reveal_target,
+};
 use app_lib::pty::session::{utf8_safe_prefix_len, Utf8StreamSplitter};
 use app_lib::pty::PtyManager;
-use app_lib::wallpaper_engine::parser::parse_active_wallpaper;
+use app_lib::storage::{load_state_from_path, save_state_to_path, AppSavedState};
+use app_lib::wallpaper_engine::parser::{parse_active_wallpaper, resolve_wallpaper_target};
 use app_lib::watcher::WatcherManager;
+use app_lib::window_cmd::{validate_dropped_image_path, validate_update_download};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -181,4 +186,64 @@ fn process_job_terminates_assigned_child_on_drop() {
         let _ = child.wait();
     }
     assert!(exited, "child process assigned to ProcessJob was not terminated on drop");
+}
+
+#[test]
+fn security_hardening_guards_updater_dropped_files_fs_and_we_parser() {
+    // 1. Updater URL & asset validation
+    assert!(validate_update_download(
+        "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/BinBox.Studio_0.2.7_x64-setup.exe",
+        "BinBox.Studio_0.2.7_x64-setup.exe",
+    )
+    .is_ok());
+    assert!(validate_update_download(
+        "https://github.com/other/repo/releases/download/v1.0/setup.exe",
+        "setup.exe",
+    )
+    .is_err());
+    assert!(validate_update_download(
+        "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/setup.exe",
+        "..\\escape.exe",
+    )
+    .is_err());
+
+    // 2. External opener & File Explorer reveal validation
+    assert!(validate_external_target(r"C:\Temp\evil.exe::$DATA").is_err());
+    assert!(validate_external_target("C:\\Temp\\evil.wsf . ").is_err());
+    assert!(validate_reveal_target(r"\\attacker\share\file.txt").is_err());
+
+    // 3. Dropped image allowlist + atomic storage + WE traversal/recursion guard
+    let dir = temp_dir("binbox_int_hardening");
+    let bad_drop = dir.join("script.bat");
+    let good_drop = dir.join("clip.webp");
+    fs::write(&bad_drop, b"@echo off").unwrap();
+    fs::write(&good_drop, b"RIFF").unwrap();
+    assert!(validate_dropped_image_path(&bad_drop).is_err());
+    assert_eq!(validate_dropped_image_path(&good_drop).unwrap(), "webp");
+
+    let state_path = dir.join("state.json");
+    let sample_state = AppSavedState {
+        layout: Some(serde_json::json!({ "kind": "leaf", "key": "p1" })),
+        panels: Some(serde_json::json!([])),
+        focused: Some("p1".to_string()),
+        theme_opts: None,
+        workspaces: None,
+        active_workspace_id: Some("ws_1".to_string()),
+        background_settings: None,
+    };
+    save_state_to_path(&state_path, &sample_state).unwrap();
+    let loaded = load_state_from_path(&state_path).unwrap().unwrap();
+    assert_eq!(loaded.focused.as_deref(), Some("p1"));
+
+    let wp_dir = dir.join("wp");
+    let cache = dir.join("we_cache");
+    fs::create_dir_all(&wp_dir).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    let proj = wp_dir.join("project.json");
+    fs::write(&proj, r#"{"title":"Safe","file":"project.json","preview":"../clip.webp"}"#).unwrap();
+    let info = resolve_wallpaper_target(&proj, &cache).unwrap();
+    assert_eq!(info.title.as_deref(), Some("Safe"));
+    assert!(info.thumbnail_path.is_none());
+
+    let _ = fs::remove_dir_all(&dir);
 }

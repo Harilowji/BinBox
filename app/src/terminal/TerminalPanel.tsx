@@ -175,7 +175,7 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
 
       openMenu(e, items);
     },
-    [term, openMenu],
+    [term, openMenu, sendBytes],
   );
 
   // Đẩy thư mục thật lên store để Ctrl+Shift+D nhân đôi panel *ở đúng chỗ shell đang đứng*,

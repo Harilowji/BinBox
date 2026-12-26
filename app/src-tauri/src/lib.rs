@@ -2,12 +2,12 @@ mod audio;
 mod browser;
 pub mod fs_cmd;
 pub mod pty;
-mod storage;
+pub mod storage;
 mod system;
 mod wallpaper;
 pub mod wallpaper_engine;
 pub mod watcher;
-mod window_cmd;
+pub mod window_cmd;
 
 use pty::session::SessionId;
 use pty::PtyManager;

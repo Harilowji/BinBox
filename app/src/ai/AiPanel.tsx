@@ -183,10 +183,29 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     try {
       const trimmedEndpoint = config.endpoint.trim().replace(/\/+$/, "");
       const hasApiKey = Boolean(config.apiKey.trim());
-      const isLocalEndpoint = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(trimmedEndpoint);
+      let parsedEndpoint: URL | null = null;
+      if (trimmedEndpoint) {
+        try {
+          const candidate = new URL(trimmedEndpoint);
+          if (candidate.protocol === "http:" || candidate.protocol === "https:") {
+            parsedEndpoint = candidate;
+          } else if (hasApiKey) {
+            throw new Error("AI Endpoint chỉ hỗ trợ giao thức http:// hoặc https://.");
+          }
+        } catch (urlErr) {
+          if (hasApiKey) {
+            throw urlErr instanceof Error
+              ? urlErr
+              : new Error("Địa chỉ AI Endpoint không hợp lệ.");
+          }
+        }
+      }
+      const isLocalEndpoint =
+        parsedEndpoint !== null &&
+        /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(parsedEndpoint.hostname);
 
       // Thử gọi OpenAI-compatible endpoint (Ollama local hoặc API cloud)
-      if (trimmedEndpoint && (hasApiKey || isLocalEndpoint)) {
+      if (parsedEndpoint && (hasApiKey || isLocalEndpoint)) {
         abortControllerRef.current?.abort();
         const controller = new AbortController();
         abortControllerRef.current = controller;
@@ -347,7 +366,11 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       setSaveError("Vui lòng nhập tên tệp.");
       return;
     }
-    if (trimmedName.includes("..")) {
+    if (
+      trimmedName.includes("..") ||
+      /^(\\\\|\/\/)/.test(trimmedName) ||
+      /[\x00-\x1f]/.test(trimmedName)
+    ) {
       setSaveError("Tên tệp không hợp lệ.");
       return;
     }

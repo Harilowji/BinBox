@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
+import { invoke } from "@tauri-apps/api/core";
 import { Folder, Globe, Sparkles, Terminal, ChevronRight, HardDrive } from "lucide-react";
 
 type Props = {
@@ -10,21 +11,19 @@ type Props = {
   onOpenRecent: (path: string) => void;
 };
 
-const DEFAULT_RECENT_PROJECTS = [
-  "D:\\Project\\01_My_GitHub_Repos\\BinBox",
-  "D:\\Project\\01_My_GitHub_Repos\\spotify-wallpaper-engine-sync",
-  "C:\\Users\\Shadow",
-];
-
-function getRecentProjects(): string[] {
+function getSavedRecentProjects(): string[] {
   try {
     const saved = localStorage.getItem("binbox:recent-projects");
     if (saved) {
       const parsed = JSON.parse(saved);
-      if (Array.isArray(parsed) && parsed.length > 0) return parsed.slice(0, 4);
+      if (Array.isArray(parsed)) {
+        return parsed
+          .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+          .slice(0, 4);
+      }
     }
   } catch {}
-  return DEFAULT_RECENT_PROJECTS;
+  return [];
 }
 
 export function HeroGlassDashboard({
@@ -35,18 +34,31 @@ export function HeroGlassDashboard({
   onOpenRecent,
 }: Props) {
   const [now, setNow] = useState<Date>(new Date());
-  const [recentProjects, setRecentProjects] = useState<string[]>([]);
+  const [recentProjects, setRecentProjects] = useState<string[]>(() => getSavedRecentProjects());
   const [appVersion, setAppVersion] = useState<string>("0.2.6");
 
   useEffect(() => {
-    setRecentProjects(getRecentProjects());
+    let alive = true;
+    const saved = getSavedRecentProjects();
+    if (saved.length > 0) {
+      setRecentProjects(saved);
+    } else if ("__TAURI_INTERNALS__" in window) {
+      invoke<string>("fs_cwd")
+        .then((cwd) => {
+          if (alive && cwd && cwd.trim()) setRecentProjects([cwd.trim()]);
+        })
+        .catch(() => {});
+    }
     getVersion()
       .then((v) => {
-        if (v) setAppVersion(v);
+        if (alive && v) setAppVersion(v);
       })
       .catch(() => {});
     const timer = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(timer);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
   }, []);
 
   const timeStr = now.toLocaleTimeString([], {

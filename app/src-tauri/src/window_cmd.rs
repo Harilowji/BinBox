@@ -162,44 +162,103 @@ pub fn app_open_emoji_picker() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+struct ClipboardGuard;
+
+#[cfg(target_os = "windows")]
+impl ClipboardGuard {
+    fn open() -> Result<Self, String> {
+        extern "system" {
+            fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
+        }
+        // Another app (e.g. Windows Clipboard History) can briefly hold the clipboard lock.
+        for attempt in 0..6 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return Ok(Self);
+            }
+            if attempt < 5 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err("Cannot open Windows clipboard".into())
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        extern "system" {
+            fn CloseClipboard() -> i32;
+        }
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+const MAX_CLIPBOARD_PIXELS: usize = 64_000_000; // ~256 MB RGBA cap
+const MAX_DROPPED_IMAGE_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
+const ALLOWED_IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tif", "tiff", "avif",
+];
+
+fn checked_rgba_len(width: u32, height: u32) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("Invalid zero-dimension bitmap".into());
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "Bitmap dimensions overflow".to_string())?;
+    if pixels > MAX_CLIPBOARD_PIXELS {
+        return Err(format!("Clipboard image exceeds maximum size ({pixels} pixels)"));
+    }
+    pixels
+        .checked_mul(4)
+        .ok_or_else(|| "Bitmap buffer size overflow".to_string())
+}
+
 /// Đọc text từ Clipboard của Windows trực tiếp qua Win32 API (không bị chặn bởi browser sandbox).
 #[tauri::command]
 pub fn app_clipboard_read_text() -> Result<String, String> {
     #[cfg(target_os = "windows")]
     {
         extern "system" {
-            fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
-            fn CloseClipboard() -> i32;
             fn GetClipboardData(uFormat: u32) -> *mut std::ffi::c_void;
             fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut u16;
             fn GlobalUnlock(hMem: *mut std::ffi::c_void) -> i32;
+            fn GlobalSize(hMem: *mut std::ffi::c_void) -> usize;
         }
         const CF_UNICODETEXT: u32 = 13;
+        let Ok(_clip) = ClipboardGuard::open() else {
+            return Ok(String::new());
+        };
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                let h = GetClipboardData(CF_UNICODETEXT);
-                let text = if !h.is_null() {
-                    let ptr = GlobalLock(h);
-                    if !ptr.is_null() {
-                        let mut len = 0;
-                        while *ptr.add(len) != 0 {
-                            len += 1;
-                        }
-                        let slice = std::slice::from_raw_parts(ptr, len);
-                        let s = String::from_utf16_lossy(slice);
-                        let _ = GlobalUnlock(h);
-                        s
-                    } else {
-                        String::new()
+            let h = GetClipboardData(CF_UNICODETEXT);
+            let text = if !h.is_null() {
+                let max_units = GlobalSize(h) / std::mem::size_of::<u16>();
+                let ptr = GlobalLock(h);
+                if !ptr.is_null() && max_units > 0 {
+                    let mut len = 0usize;
+                    while len < max_units && *ptr.add(len) != 0 {
+                        len += 1;
                     }
+                    let slice = std::slice::from_raw_parts(ptr, len);
+                    let s = String::from_utf16_lossy(slice);
+                    let _ = GlobalUnlock(h);
+                    s
                 } else {
+                    if !ptr.is_null() {
+                        let _ = GlobalUnlock(h);
+                    }
                     String::new()
-                };
-                let _ = CloseClipboard();
-                return Ok(text);
-            }
+                }
+            } else {
+                String::new()
+            };
+            return Ok(text);
         }
     }
+    #[allow(unreachable_code)]
     Ok(String::new())
 }
 
@@ -209,8 +268,6 @@ pub fn app_clipboard_write_text(text: String) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         extern "system" {
-            fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
-            fn CloseClipboard() -> i32;
             fn EmptyClipboard() -> i32;
             fn SetClipboardData(uFormat: u32, hMem: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
             fn GlobalAlloc(uFlags: u32, dwBytes: usize) -> *mut std::ffi::c_void;
@@ -222,23 +279,24 @@ pub fn app_clipboard_write_text(text: String) -> Result<(), String> {
         const GMEM_MOVEABLE: u32 = 0x0002;
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
         let bytes = wide.len() * std::mem::size_of::<u16>();
+        let _clip = ClipboardGuard::open()?;
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) != 0 {
-                let _ = EmptyClipboard();
-                let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if !h.is_null() {
-                    let ptr = GlobalLock(h);
-                    if !ptr.is_null() {
-                        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-                        let _ = GlobalUnlock(h);
-                        if SetClipboardData(CF_UNICODETEXT, h).is_null() {
-                            let _ = GlobalFree(h);
-                        }
-                    } else {
-                        let _ = GlobalFree(h);
-                    }
+            let _ = EmptyClipboard();
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if h.is_null() {
+                return Err("GlobalAlloc failed for clipboard text".into());
+            }
+            let ptr = GlobalLock(h);
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(h);
+                if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                    let _ = GlobalFree(h);
+                    return Err("SetClipboardData failed".into());
                 }
-                let _ = CloseClipboard();
+            } else {
+                let _ = GlobalFree(h);
+                return Err("GlobalLock failed for clipboard text".into());
             }
         }
     }
@@ -380,8 +438,6 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
             BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
         };
         extern "system" {
-            fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
-            fn CloseClipboard() -> i32;
             fn IsClipboardFormatAvailable(format: u32) -> i32;
             fn GetClipboardData(uFormat: u32) -> *mut std::ffi::c_void;
             fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut u16;
@@ -390,12 +446,9 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
         }
         const CF_BITMAP: u32 = 2;
         let cf_png = png_clipboard_format();
+        let clip = ClipboardGuard::open()?;
 
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
-                return Err("Cannot open Windows clipboard".into());
-            }
-
             // 1. Ưu tiên định dạng PNG gốc nếu clipboard có sẵn.
             if cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0 {
                 let h = GetClipboardData(cf_png);
@@ -405,7 +458,7 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
                     if !ptr.is_null() && size > 0 {
                         let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
                         let _ = GlobalUnlock(h);
-                        let _ = CloseClipboard();
+                        drop(clip);
                         let dest = next_temp_paste_path("png");
                         std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
                         return Ok(dest.to_string_lossy().into_owned());
@@ -430,6 +483,7 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
                     if obj_res > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
                         let width = bmp.bmWidth as u32;
                         let height = bmp.bmHeight as u32;
+                        let buf_len = checked_rgba_len(width, height)?;
                         let mut bmi = BITMAPINFO {
                             bmiHeader: BITMAPINFOHEADER {
                                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -442,12 +496,11 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
                             },
                             ..Default::default()
                         };
-                        let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+                        let mut bgra = vec![0u8; buf_len];
                         let screen_dc = GetDC(None);
                         let mem_dc = CreateCompatibleDC(Some(screen_dc));
                         if mem_dc.is_invalid() {
                             let _ = ReleaseDC(None, screen_dc);
-                            let _ = CloseClipboard();
                             return Err("Failed to create compatible DC for clipboard bitmap".into());
                         }
                         let lines = GetDIBits(
@@ -461,7 +514,7 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
                         );
                         let _ = DeleteDC(mem_dc);
                         let _ = ReleaseDC(None, screen_dc);
-                        let _ = CloseClipboard();
+                        drop(clip);
 
                         if lines > 0 {
                             let all_zero_alpha = bgra.chunks_exact(4).all(|px| px[3] == 0);
@@ -480,8 +533,6 @@ pub fn app_clipboard_save_image_temp() -> Result<String, String> {
                     }
                 }
             }
-
-            let _ = CloseClipboard();
         }
         return Err("No image found in Windows clipboard".into());
     }
@@ -508,8 +559,6 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
         BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     extern "system" {
-        fn OpenClipboard(hWndNewOwner: *mut std::ffi::c_void) -> i32;
-        fn CloseClipboard() -> i32;
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn GetClipboardData(uFormat: u32) -> *mut std::ffi::c_void;
         fn GlobalLock(hMem: *mut std::ffi::c_void) -> *mut u16;
@@ -519,12 +568,9 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
     const CF_BITMAP: u32 = 2;
     const CF_HDROP: u32 = 15;
     let cf_png = png_clipboard_format();
+    let clip = ClipboardGuard::open()?;
 
     unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return Err("Cannot open Windows clipboard".into());
-        }
-
         // 1. Ưu tiên định dạng PNG gốc nếu clipboard có sẵn.
         if cf_png != 0 && IsClipboardFormatAvailable(cf_png) != 0 {
             let h = GetClipboardData(cf_png);
@@ -534,7 +580,7 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
                 if !ptr.is_null() && size > 0 {
                     let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
                     let _ = GlobalUnlock(h);
-                    let _ = CloseClipboard();
+                    drop(clip);
                     let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
                     return Ok(Some(img));
                 }
@@ -581,7 +627,7 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
                     let _ = GlobalUnlock(h);
                 }
                 if let Some(img_path) = first_image {
-                    let _ = CloseClipboard();
+                    drop(clip);
                     let img = image::open(&img_path).map_err(|e| e.to_string())?;
                     return Ok(Some(img));
                 }
@@ -602,6 +648,7 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
                 if obj_res > 0 && bmp.bmWidth > 0 && bmp.bmHeight > 0 {
                     let width = bmp.bmWidth as u32;
                     let height = bmp.bmHeight as u32;
+                    let buf_len = checked_rgba_len(width, height)?;
                     let mut bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
                             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -614,12 +661,11 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
                         },
                         ..Default::default()
                     };
-                    let mut bgra = vec![0u8; (width as usize) * (height as usize) * 4];
+                    let mut bgra = vec![0u8; buf_len];
                     let screen_dc = GetDC(None);
                     let mem_dc = CreateCompatibleDC(Some(screen_dc));
                     if mem_dc.is_invalid() {
                         let _ = ReleaseDC(None, screen_dc);
-                        let _ = CloseClipboard();
                         return Err("Failed to create compatible DC for clipboard bitmap".into());
                     }
                     let lines = GetDIBits(
@@ -633,7 +679,7 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
                     );
                     let _ = DeleteDC(mem_dc);
                     let _ = ReleaseDC(None, screen_dc);
-                    let _ = CloseClipboard();
+                    drop(clip);
 
                     if lines > 0 {
                         let all_zero_alpha = bgra.chunks_exact(4).all(|px| px[3] == 0);
@@ -651,8 +697,6 @@ fn read_clipboard_dynamic_image() -> Result<Option<image::DynamicImage>, String>
                 }
             }
         }
-
-        let _ = CloseClipboard();
     }
     Ok(None)
 }
@@ -670,29 +714,132 @@ pub fn app_clipboard_save_agy_image() -> Result<Option<u32>, String> {
             .map(std::path::PathBuf::from)
             .ok_or_else(|| "USERPROFILE environment variable not found".to_string())?;
 
+        let rgb = img.to_rgb8();
         let mut slot = 1u32;
         while slot <= 99 {
             let jpg_path = home.join(format!("clipboard_temp_{slot}.jpg"));
-            if !jpg_path.exists() {
-                let rgb = img.to_rgb8();
-                let mut file = std::fs::File::create(&jpg_path).map_err(|e| e.to_string())?;
-                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 80);
-                encoder
-                    .encode(
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&jpg_path)
+            {
+                Ok(mut file) => {
+                    let mut encoder =
+                        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, 80);
+                    if let Err(err) = encoder.encode(
                         rgb.as_raw(),
                         rgb.width(),
                         rgb.height(),
                         image::ExtendedColorType::Rgb8,
-                    )
-                    .map_err(|e| e.to_string())?;
-                return Ok(Some(slot));
+                    ) {
+                        drop(file);
+                        let _ = std::fs::remove_file(&jpg_path);
+                        return Err(err.to_string());
+                    }
+                    return Ok(Some(slot));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    slot += 1;
+                }
+                Err(err) => return Err(err.to_string()),
             }
-            slot += 1;
         }
         return Err("Too many clipboard_temp_*.jpg files in home directory".into());
     }
     #[allow(unreachable_code)]
     Ok(None)
+}
+
+/// Validate that an auto-update download targets only official BinBox GitHub releases
+/// and writes a safe `.exe`/`.msi` installer filename (no traversal, no arbitrary repos).
+pub fn validate_update_download(
+    download_url: &str,
+    asset_name: &str,
+) -> Result<(String, String), String> {
+    let parsed = tauri::Url::parse(download_url.trim())
+        .map_err(|_| "Invalid update download URL".to_string())?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return Err("Update download URL must be a plain HTTPS URL".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    if host != "github.com" {
+        return Err(format!("Blocked untrusted update host: {host}"));
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    const EXPECTED_PREFIX: &str = "/harilowji/binbox/releases/download/";
+    if !path_lower.starts_with(EXPECTED_PREFIX) || path_lower.len() <= EXPECTED_PREFIX.len() {
+        return Err("Update URL must point to an official BinBox GitHub release asset".to_string());
+    }
+    if parsed
+        .path_segments()
+        .is_none_or(|mut segs| segs.any(|s| s.is_empty() || s == "." || s == ".."))
+    {
+        return Err("Update URL contains invalid path segments".to_string());
+    }
+
+    let trimmed_name = asset_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name.len() > 128
+        || trimmed_name.contains("..")
+        || trimmed_name.contains('/')
+        || trimmed_name.contains('\\')
+        || !trimmed_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("Invalid installer file name".to_string());
+    }
+    let lower_name = trimmed_name.to_ascii_lowercase();
+    if !(lower_name.ends_with(".exe") || lower_name.ends_with(".msi")) {
+        return Err("Update asset must be a .exe or .msi installer".to_string());
+    }
+
+    Ok((parsed.to_string(), trimmed_name.to_string()))
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_batch_path(path: &str) -> Result<String, String> {
+    if path.is_empty()
+        || path.chars().any(|c| {
+            c.is_control() || matches!(c, '"' | '&' | '|' | '<' | '>' | '^' | '!')
+        })
+    {
+        return Err("Path contains characters unsafe for Windows batch execution".to_string());
+    }
+    Ok(path.replace('%', "%%"))
+}
+
+/// Validate a dropped image path before copying into `%TEMP%` (blocks non-images, UNC, and oversized files).
+pub fn validate_dropped_image_path(src: &std::path::Path) -> Result<String, String> {
+    let raw = src.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err("Blocked empty or UNC dropped path".into());
+    }
+    if !src.is_file() {
+        return Err("Dropped path is not a file".into());
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| ALLOWED_IMAGE_EXTS.contains(&e.as_str()))
+        .ok_or_else(|| "Dropped file is not a supported image format".to_string())?;
+    let meta = std::fs::metadata(src).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_DROPPED_IMAGE_BYTES {
+        return Err(format!(
+            "Dropped image exceeds maximum allowed size ({} MB)",
+            MAX_DROPPED_IMAGE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(ext)
 }
 
 /// Tải bộ cài đặt từ GitHub Release về `%TEMP%\binbox-update\`, chạy cài đặt im lặng và tự khởi động lại app.
@@ -707,29 +854,24 @@ pub async fn app_download_and_install_update(
         use std::os::windows::process::CommandExt;
         use std::process::Command;
 
-        if !download_url.starts_with("https://github.com/")
-            && !download_url.starts_with("https://objects.githubusercontent.com/")
-        {
-            return Err("Invalid update download URL".into());
-        }
-
-        let safe_name: String = asset_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .collect();
-        if safe_name.is_empty() {
-            return Err("Invalid installer file name".into());
-        }
+        let (validated_url, safe_name) = validate_update_download(&download_url, &asset_name)?;
 
         let update_dir = std::env::temp_dir().join("binbox-update");
         std::fs::create_dir_all(&update_dir).map_err(|e| e.to_string())?;
         let installer_path = update_dir.join(&safe_name);
-        let url_clone = download_url.clone();
+        let url_clone = validated_url.clone();
         let dest_clone = installer_path.clone();
 
         tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
             let status = Command::new("curl.exe")
                 .args([
+                    "--proto",
+                    "=https",
+                    "--tlsv1.2",
+                    "--connect-timeout",
+                    "20",
+                    "--max-time",
+                    "300",
                     "-L",
                     "-f",
                     "-s",
@@ -755,10 +897,11 @@ pub async fn app_download_and_install_update(
         .await
         .map_err(|e| e.to_string())??;
 
-        let exe_path = std::env::current_exe()
+        let raw_exe_path = std::env::current_exe()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| r"%LOCALAPPDATA%\BinBox Studio\BinBox Studio.exe".to_string());
-        let inst_str = installer_path.to_string_lossy().into_owned();
+            .map_err(|e| format!("Failed to determine executable path: {e}"))?;
+        let exe_path = sanitize_batch_path(&raw_exe_path)?;
+        let inst_str = sanitize_batch_path(&installer_path.to_string_lossy())?;
         let install_cmd = if safe_name.to_ascii_lowercase().ends_with(".msi") {
             format!(r#"msiexec /i "{inst_str}" /passive /norestart"#)
         } else {
@@ -792,14 +935,7 @@ pub async fn app_download_and_install_update(
 #[tauri::command]
 pub fn app_save_dropped_image_temp(path: String) -> Result<String, String> {
     let src = std::path::Path::new(&path);
-    if !src.is_file() {
-        return Err("Dropped path is not a file".into());
-    }
-    let ext = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_else(|| "png".to_string());
+    let ext = validate_dropped_image_path(src)?;
     #[cfg(target_os = "windows")]
     let dest = next_temp_paste_path(&ext);
     #[cfg(not(target_os = "windows"))]
@@ -813,34 +949,40 @@ pub fn app_save_dropped_image_temp(path: String) -> Result<String, String> {
 pub fn app_launch_dev_update() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
-        use std::path::PathBuf;
+        use std::os::windows::process::CommandExt;
+        use std::path::{Path, PathBuf};
         use std::process::Command;
+
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        let is_binbox_repo_root = |dir: &Path| {
+            dir.join("update.bat").is_file()
+                && dir.join("app").join("src-tauri").join("Cargo.toml").is_file()
+        };
 
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(cwd) = std::env::current_dir() {
             for anc in cwd.ancestors() {
-                candidates.push(anc.join("update.bat"));
+                if is_binbox_repo_root(anc) {
+                    candidates.push(anc.join("update.bat"));
+                }
             }
         }
         if let Ok(exe) = std::env::current_exe() {
             for anc in exe.ancestors() {
-                candidates.push(anc.join("update.bat"));
+                if is_binbox_repo_root(anc) {
+                    candidates.push(anc.join("update.bat"));
+                }
             }
         }
-        candidates.push(PathBuf::from(r"D:\Project\01_My_GitHub_Repos\BinBox\update.bat"));
 
         let script_path = candidates
             .into_iter()
-            .find(|p| p.is_file())
-            .ok_or_else(|| "Không tìm thấy tập lệnh update.bat trong thư mục dự án.".to_string())?;
+            .next()
+            .ok_or_else(|| "Không tìm thấy tập lệnh update.bat trong thư mục dự án BinBox.".to_string())?;
 
         Command::new("cmd")
-            .args([
-                "/c",
-                "start",
-                "BinBox Studio - Auto Update & GitHub Push",
-                &script_path.to_string_lossy(),
-            ])
+            .args(["/C", &script_path.to_string_lossy()])
+            .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|e| e.to_string())?;
     }
@@ -897,4 +1039,115 @@ pub fn app_window_set_fullscreen(
     }
 
     Ok(fullscreen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn validate_update_download_allows_official_binbox_releases_only() {
+        let (url, name) = validate_update_download(
+            "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/BinBox.Studio_0.2.7_x64-setup.exe",
+            "BinBox.Studio_0.2.7_x64-setup.exe",
+        )
+        .unwrap();
+        assert!(url.contains("/Harilowji/BinBox/releases/download/"));
+        assert_eq!(name, "BinBox.Studio_0.2.7_x64-setup.exe");
+
+        assert!(validate_update_download(
+            "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/BinBox.Studio_0.2.7_x64_en-US.msi",
+            "BinBox.Studio_0.2.7_x64_en-US.msi",
+        )
+        .is_ok());
+
+        for (bad_url, bad_name) in [
+            // Foreign GitHub repository (supply-chain hijack)
+            (
+                "https://github.com/attacker/malware/releases/download/v1.0/setup.exe",
+                "setup.exe",
+            ),
+            // Plain HTTP downgrade
+            (
+                "http://github.com/Harilowji/BinBox/releases/download/v0.2.7/setup.exe",
+                "setup.exe",
+            ),
+            // Untrusted host
+            ("https://evil.example.com/setup.exe", "setup.exe"),
+            // Path traversal in asset filename
+            (
+                "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/setup.exe",
+                "..\\..\\evil.exe",
+            ),
+            (
+                "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/setup.exe",
+                "../evil.exe",
+            ),
+            // Disallowed script extension
+            (
+                "https://github.com/Harilowji/BinBox/releases/download/v0.2.7/run.cmd",
+                "run.cmd",
+            ),
+            // Credentials embedded in URL
+            (
+                "https://user:pass@github.com/Harilowji/BinBox/releases/download/v0.2.7/setup.exe",
+                "setup.exe",
+            ),
+        ] {
+            assert!(
+                validate_update_download(bad_url, bad_name).is_err(),
+                "expected rejection for ({bad_url}, {bad_name})"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_batch_path_escapes_percent_and_blocks_shell_metachars() {
+        assert_eq!(
+            sanitize_batch_path(r"C:\Users\100%Dev\BinBox Studio.exe").unwrap(),
+            r"C:\Users\100%%Dev\BinBox Studio.exe"
+        );
+        for dangerous in [
+            r#"C:\bad"quote\app.exe"#,
+            "C:\\bad&calc\\app.exe",
+            "C:\\bad|pipe\\app.exe",
+            "C:\\bad\nline\\app.exe",
+        ] {
+            assert!(
+                sanitize_batch_path(dangerous).is_err(),
+                "expected batch metachar rejection: {dangerous}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_dropped_image_path_allows_images_and_blocks_executables_and_unc() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("binbox_drop_test_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let png = dir.join("shot.png");
+        let exe = dir.join("payload.exe");
+        fs::write(&png, b"\x89PNG\r\n\x1a\n").unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+
+        assert_eq!(validate_dropped_image_path(&png).unwrap(), "png");
+        assert!(validate_dropped_image_path(&exe).is_err());
+        assert!(validate_dropped_image_path(std::path::Path::new(r"\\server\share\shot.png")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checked_rgba_len_rejects_zero_and_oversized_dimensions() {
+        assert_eq!(checked_rgba_len(100, 50).unwrap(), 20_000);
+        assert!(checked_rgba_len(0, 50).is_err());
+        assert!(checked_rgba_len(20_000, 20_000).is_err());
+        assert!(checked_rgba_len(u32::MAX, u32::MAX).is_err());
+    }
 }
