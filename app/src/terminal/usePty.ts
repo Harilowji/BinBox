@@ -273,74 +273,84 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       });
     });
 
-    const channel = new Channel<ArrayBuffer>();
-    channel.onmessage = (buf) => {
-      const data = new Uint8Array(buf);
-      if (!imageAddonPromise && containsImageProtocol(data, imageProtocolStates)) {
-        imageAddonPromise = import("@xterm/addon-image")
-          .then(({ ImageAddon }) => {
-            if (disposed) return;
-            term.loadAddon(new ImageAddon({
-              pixelLimit: 4_194_304,
-              storageLimit: 32,
-              sixelSizeLimit: 8_000_000,
-              iipSizeLimit: 8_000_000,
-            }));
-          })
-          .catch(() => {
-            // Text output remains available when inline-image support cannot be loaded.
-          });
-      }
-
-      if (imageAddonPromise) {
-        // Từ chunk ảnh đầu tiên trở đi giữ một hàng đợi nhỏ để không chunk text nào
-        // vượt qua chunk đang chờ addon tải xong.
-        outputChain = outputChain
-          .then(() => imageAddonPromise)
-          .then(() => writeOutput(data));
-      } else {
-        void writeOutput(data);
-      }
-    };
-
     const cols = term.cols > 0 ? term.cols : 80;
     const rows = term.rows > 0 ? term.rows : 24;
     let lastSentCols = cols;
     let lastSentRows = rows;
 
-    invoke<number>("pty_spawn", {
-      shell: opts.shell ?? null,
-      cwd: opts.cwd ?? null,
-      rows,
-      cols,
-      onData: channel,
-    })
-      .then((newId) => {
-        if (disposed) {
-          invoke("pty_kill", { sessionId: newId }).catch(() => {});
-          return;
+    // Outside Tauri (e.g. Vite browser preview), `@tauri-apps/api/core`'s `Channel` throws
+    // synchronously in its constructor because `__TAURI_INTERNALS__` is absent. Guard here so
+    // opening a Terminal tile never crashes the React tree.
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      setError("Desktop PTY bridge unavailable in browser preview");
+      setState("error");
+      term.writeln("\x1b[36mBinBox Terminal — Browser Preview Mode\x1b[0m");
+      term.writeln("Native ConPTY shell requires the Tauri desktop runtime.");
+    } else {
+      const channel = new Channel<ArrayBuffer>();
+      channel.onmessage = (buf) => {
+        const data = new Uint8Array(buf);
+        if (!imageAddonPromise && containsImageProtocol(data, imageProtocolStates)) {
+          imageAddonPromise = import("@xterm/addon-image")
+            .then(({ ImageAddon }) => {
+              if (disposed) return;
+              term.loadAddon(new ImageAddon({
+                pixelLimit: 4_194_304,
+                storageLimit: 32,
+                sixelSizeLimit: 8_000_000,
+                iipSizeLimit: 8_000_000,
+              }));
+            })
+            .catch(() => {
+              // Text output remains available when inline-image support cannot be loaded.
+            });
         }
-        id = newId;
-        setSessionId(newId);
-        setState("running");
-        flush();
-        // Đồng bộ lại kích thước nếu container đã fit khác trước lúc `pty_spawn` resolve.
-        if (term.rows > 0 && term.cols > 0 && (term.rows !== lastSentRows || term.cols !== lastSentCols)) {
-          lastSentRows = term.rows;
-          lastSentCols = term.cols;
-          invoke("pty_resize", { sessionId: newId, rows: term.rows, cols: term.cols }).catch(() => {});
+
+        if (imageAddonPromise) {
+          // Từ chunk ảnh đầu tiên trở đi giữ một hàng đợi nhỏ để không chunk text nào
+          // vượt qua chunk đang chờ addon tải xong.
+          outputChain = outputChain
+            .then(() => imageAddonPromise)
+            .then(() => writeOutput(data));
+        } else {
+          void writeOutput(data);
         }
-        // Chỉ panel đang được chọn mới giành con trỏ, nếu không panel mount sau cùng
-        // sẽ cướp focus của panel user vừa bấm vào.
-        if (!opts.panelKey || useSessions.getState().focused === opts.panelKey) term.focus();
+      };
+
+      invoke<number>("pty_spawn", {
+        shell: opts.shell ?? null,
+        cwd: opts.cwd ?? null,
+        rows,
+        cols,
+        onData: channel,
       })
-      .catch((e) => {
-        if (disposed) return;
-        const msg = String(e);
-        setError(msg);
-        setState("error");
-        term.writeln(`\r\n\x1b[31m[Terminal spawn error]\x1b[0m ${msg}`);
-      });
+        .then((newId) => {
+          if (disposed) {
+            invoke("pty_kill", { sessionId: newId }).catch(() => {});
+            return;
+          }
+          id = newId;
+          setSessionId(newId);
+          setState("running");
+          flush();
+          // Đồng bộ lại kích thước nếu container đã fit khác trước lúc `pty_spawn` resolve.
+          if (term.rows > 0 && term.cols > 0 && (term.rows !== lastSentRows || term.cols !== lastSentCols)) {
+            lastSentRows = term.rows;
+            lastSentCols = term.cols;
+            invoke("pty_resize", { sessionId: newId, rows: term.rows, cols: term.cols }).catch(() => {});
+          }
+          // Chỉ panel đang được chọn mới giành con trỏ, nếu không panel mount sau cùng
+          // sẽ cướp focus của panel user vừa bấm vào.
+          if (!opts.panelKey || useSessions.getState().focused === opts.panelKey) term.focus();
+        })
+        .catch((e) => {
+          if (disposed) return;
+          const msg = String(e);
+          setError(msg);
+          setState("error");
+          term.writeln(`\r\n\x1b[31m[Terminal spawn error]\x1b[0m ${msg}`);
+        });
+    }
 
     // `fit()` chạy ngay mỗi khung hình để canvas không bị co giãn méo, nhưng `pty_resize`
     // hoãn 90ms và bỏ qua nếu số hàng/cột không đổi — tránh ép ConPTY/TUI vẽ lại liên tục

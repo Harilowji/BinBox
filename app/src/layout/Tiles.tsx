@@ -12,6 +12,7 @@ import {
 } from "./geometry";
 import { setSnapshot } from "./snapshot";
 import { HeroGlassDashboard } from "./HeroGlassDashboard";
+import { PanelErrorBoundary } from "../ui/PanelErrorBoundary";
 
 // Terminal is the default view, while the auxiliary panels load on demand. This keeps the
 // initial renderer path smaller without changing the lifetime of already-open panels.
@@ -431,36 +432,42 @@ const PanelHost = memo(function PanelHost({
         style={motionOffset ? { transform: `translate3d(${motionOffset.x}px, ${motionOffset.y}px, 0)` } : undefined}
         onTransitionEnd={finishPanelMotion}
       >
-        <Suspense fallback={<div className="panel-loading" aria-label="Loading panel" />}>
-          {shouldRenderPanel && (panel.type === "preview" && panel.path ? (
-            <PreviewPanel panelKey={panel.key} path={panel.path} mode={panel.mode} />
-          ) : panel.type === "explorer" ? (
-            <ExplorerPanel panelKey={panel.key} path={panel.path} />
-          ) : panel.type === "web" ? (
-            <WebPanel
-              panelKey={panel.key}
-              url={panel.url}
-              suppressed={!visible || !!workspaceMotion}
-            />
-          ) : panel.type === "settings" ? (
-            // Settings là popup từ giờ, không còn dựng trong tile — state cũ lưu từ trước
-            // được dọn lúc hydrate (`App.tsx`); nhánh này chỉ là lưới an toàn, không nên
-            // bao giờ chạy tới trong thực tế.
-            null
-          ) : panel.type === "system" ? (
-            <SystemPanel panelKey={panel.key} visible={visible} />
-          ) : panel.type === "ai" ? (
-            <AiPanel panelKey={panel.key} />
-          ) : (
-            <TerminalPanel
-              panelKey={panel.key}
-              shell={panel.shell}
-              cwd={panel.cwd}
-              theme={theme}
-              visible={visible}
-            />
-          ))}
-        </Suspense>
+        <PanelErrorBoundary
+          panelKey={panel.key}
+          panelType={panel.type ?? "terminal"}
+          onClose={() => useSessions.getState().remove(panel.key)}
+        >
+          <Suspense fallback={<div className="panel-loading" aria-label="Loading panel" />}>
+            {shouldRenderPanel && (panel.type === "preview" && panel.path ? (
+              <PreviewPanel panelKey={panel.key} path={panel.path} mode={panel.mode} />
+            ) : panel.type === "explorer" ? (
+              <ExplorerPanel panelKey={panel.key} path={panel.path} />
+            ) : panel.type === "web" ? (
+              <WebPanel
+                panelKey={panel.key}
+                url={panel.url}
+                suppressed={!visible || !!workspaceMotion}
+              />
+            ) : panel.type === "settings" ? (
+              // Settings là popup từ giờ, không còn dựng trong tile — state cũ lưu từ trước
+              // được dọn lúc hydrate (`App.tsx`); nhánh này chỉ là lưới an toàn, không nên
+              // bao giờ chạy tới trong thực tế.
+              null
+            ) : panel.type === "system" ? (
+              <SystemPanel panelKey={panel.key} visible={visible} />
+            ) : panel.type === "ai" ? (
+              <AiPanel panelKey={panel.key} />
+            ) : (
+              <TerminalPanel
+                panelKey={panel.key}
+                shell={panel.shell}
+                cwd={panel.cwd}
+                theme={theme}
+                visible={visible}
+              />
+            ))}
+          </Suspense>
+        </PanelErrorBoundary>
       </div>
       </div>
     </div>

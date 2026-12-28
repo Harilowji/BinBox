@@ -114,6 +114,11 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   const load = useCallback(
     async (target?: string, includeHidden = showHidden): Promise<boolean> => {
       const reqId = ++loadRequestIdRef.current;
+      if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+        setLoading(false);
+        setError("Desktop filesystem bridge unavailable in browser preview mode.");
+        return false;
+      }
       setLoading(true);
       setError(null);
       try {
@@ -149,6 +154,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   }, []);
 
   useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     let alive = true;
     invoke<DriveInfo[]>("fs_list_drives")
       .then((list) => {

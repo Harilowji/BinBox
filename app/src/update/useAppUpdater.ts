@@ -158,6 +158,7 @@ export const useAppUpdater = create<AppUpdaterStore>((set, get) => ({
 /** Tự động kiểm tra bản mới 1 lần sau khi mở app (không làm phiền nếu đang ở bản mới nhất). */
 export function scheduleInitialUpdateCheck(): void {
   if (autoCheckStarted || typeof window === "undefined") return;
+  if (!("__TAURI_INTERNALS__" in window)) return;
   autoCheckStarted = true;
   window.setTimeout(() => {
     useAppUpdater.getState().checkForUpdates(true).catch(() => {});

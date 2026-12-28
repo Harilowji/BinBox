@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import type { CommandItem } from "./commands";
-import { Search } from "lucide-react";
+import { filterCommands } from "./filterCommands";
+import { Search, X } from "lucide-react";
 
 type Props = {
   isOpen: boolean;
@@ -63,15 +64,7 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
 
   useEffect(() => () => restoreFocus(), []);
 
-  const filtered = commands.filter((cmd) => {
-    const q = query.toLowerCase().trim();
-    if (!q) return true;
-    return (
-      cmd.title.toLowerCase().includes(q) ||
-      cmd.category.toLowerCase().includes(q) ||
-      (cmd.shortcut && cmd.shortcut.toLowerCase().includes(q))
-    );
-  });
+  const filtered = useMemo(() => filterCommands(commands, query), [commands, query]);
 
   useEffect(() => {
     if (isOpen) {
@@ -118,6 +111,12 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
       setSelectedIndex((prev) =>
         filtered.length > 0 ? (prev - 1 + filtered.length) % filtered.length : 0,
       );
+    } else if (e.key === "Home" && filtered.length > 0) {
+      e.preventDefault();
+      setSelectedIndex(0);
+    } else if (e.key === "End" && filtered.length > 0) {
+      e.preventDefault();
+      setSelectedIndex(filtered.length - 1);
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (filtered[selectedIndex]) {
@@ -156,15 +155,47 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
             type="text"
             className="palette-input"
             placeholder="Type a command or search actions..."
+            aria-label="Search commands"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
+          {query && (
+            <button
+              type="button"
+              className="palette-clear-btn"
+              onClick={() => {
+                setQuery("");
+                inputRef.current?.focus({ preventScroll: true });
+              }}
+              aria-label="Clear search"
+              title="Clear search"
+            >
+              <X size={14} />
+            </button>
+          )}
+          <span className="palette-count" aria-live="polite">
+            {filtered.length}/{commands.length}
+          </span>
           <kbd className="palette-kbd">Esc</kbd>
         </div>
 
         <div className="palette-list" ref={listRef} role="listbox" aria-label="Commands">
           {filtered.length === 0 ? (
-            <div className="palette-empty">No matching commands found</div>
+            <div className="palette-empty">
+              <span>No matching commands found</span>
+              {query && (
+                <button
+                  type="button"
+                  className="palette-reset-btn"
+                  onClick={() => {
+                    setQuery("");
+                    inputRef.current?.focus({ preventScroll: true });
+                  }}
+                >
+                  Clear filter
+                </button>
+              )}
+            </div>
           ) : (
             filtered.map((cmd, idx) => (
               <div

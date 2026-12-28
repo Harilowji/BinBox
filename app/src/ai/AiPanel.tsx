@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Bot, Check, Copy, FilePlus, Play, RefreshCw, Send, Settings, Sparkles, Trash2, X } from "lucide-react";
+import { Bot, Check, Copy, Eye, EyeOff, FilePlus, Play, RefreshCw, Send, Settings, Sparkles, Square, Trash2, X } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 import { useSessions } from "../store/sessions";
 import { writeClipboardText } from "../terminal/clipboard";
+import { parseAiMessage, type AiInlineToken, type AiTextBlock } from "./aiMarkdown";
 
 const LANG_EXT_MAP: Record<string, string> = {
   bash: "sh",
@@ -99,6 +100,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   });
 
   const [showConfig, setShowConfig] = useState(false);
+  const [showApiKey, setShowApiKey] = useState(false);
   const [messages, setMessages] = useState<Message[]>([
     {
       id: "welcome",
@@ -123,6 +125,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   const saveInputRef = useRef<HTMLInputElement>(null);
   const mountedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const requestCancelledRef = useRef(false);
   const feedbackTimersRef = useRef<Set<number>>(new Set());
 
   const scheduleFeedback = (fn: () => void, ms: number) => {
@@ -179,6 +182,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
     setMessages((prev) => [...prev, userMsg]);
     setLoading(true);
+    requestCancelledRef.current = false;
 
     try {
       const trimmedEndpoint = config.endpoint.trim().replace(/\/+$/, "");
@@ -203,9 +207,14 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       const isLocalEndpoint =
         parsedEndpoint !== null &&
         /^(localhost|127\.0\.0\.1|\[::1\]|::1)$/i.test(parsedEndpoint.hostname);
+      const allowLocalProbe =
+        isLocalEndpoint &&
+        (hasApiKey ||
+          (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) ||
+          trimmedEndpoint !== DEFAULT_CONFIG.endpoint);
 
       // Thử gọi OpenAI-compatible endpoint (Ollama local hoặc API cloud)
-      if (parsedEndpoint && (hasApiKey || isLocalEndpoint)) {
+      if (parsedEndpoint && (hasApiKey || allowLocalProbe)) {
         abortControllerRef.current?.abort();
         const controller = new AbortController();
         abortControllerRef.current = controller;
@@ -279,7 +288,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
         }, 350);
         feedbackTimersRef.current.add(id);
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || requestCancelledRef.current) return;
       let demoResponse = "";
 
       const lower = textToSend.toLowerCase();
@@ -311,6 +320,18 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       ]);
     } catch (err: any) {
       if (!mountedRef.current) return;
+      if (requestCancelledRef.current || err?.name === "AbortError") {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `msg_${Date.now()}_a`,
+            role: "assistant",
+            content: "⏹️ Đã hủy yêu cầu hiện tại.",
+            timestamp: Date.now(),
+          },
+        ]);
+        return;
+      }
       setMessages((prev) => [
         ...prev,
         {
@@ -323,6 +344,13 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     } finally {
       if (mountedRef.current) setLoading(false);
     }
+  };
+
+  const handleCancelRequest = () => {
+    requestCancelledRef.current = true;
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setLoading(false);
   };
 
   const runCommandInTerminal = (cmd: string, btnId: string) => {
@@ -397,29 +425,58 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   };
 
   const copyToClipboard = (text: string, id: string) => {
-    writeClipboardText(text).catch(() => {});
-    setCopiedId(id);
-    scheduleFeedback(() => setCopiedId(null), 2000);
+    writeClipboardText(text)
+      .then(() => {
+        if (!mountedRef.current) return;
+        setCopiedId(id);
+        scheduleFeedback(() => setCopiedId(null), 2000);
+      })
+      .catch(() => {});
   };
 
+  const renderInlineTokens = (tokens: AiInlineToken[], keyPrefix: string) =>
+    tokens.map((tok, idx) => {
+      const k = `${keyPrefix}_${idx}`;
+      if (tok.type === "strong") return <strong key={k}>{tok.value}</strong>;
+      if (tok.type === "em") return <em key={k}>{tok.value}</em>;
+      if (tok.type === "code") return <code key={k} className="ai-inline-code">{tok.value}</code>;
+      return <span key={k}>{tok.value}</span>;
+    });
+
+  const renderTextBlocks = (blocks: AiTextBlock[], keyPrefix: string) =>
+    blocks.map((block, bIdx) => {
+      const bKey = `${keyPrefix}_blk${bIdx}`;
+      if (block.type === "ul") {
+        return (
+          <ul key={bKey} className="ai-list">
+            {block.items.map((item, iIdx) => (
+              <li key={`${bKey}_li${iIdx}`}>{renderInlineTokens(item, `${bKey}_li${iIdx}`)}</li>
+            ))}
+          </ul>
+        );
+      }
+      if (block.type === "ol") {
+        return (
+          <ol key={bKey} className="ai-list ordered">
+            {block.items.map((item, iIdx) => (
+              <li key={`${bKey}_li${iIdx}`}>{renderInlineTokens(item, `${bKey}_li${iIdx}`)}</li>
+            ))}
+          </ol>
+        );
+      }
+      return (
+        <p key={bKey} className="ai-paragraph">
+          {renderInlineTokens(block.tokens, bKey)}
+        </p>
+      );
+    });
+
   const renderMessageContent = (content: string, msgId: string) => {
-    // Tách các code blocks ```lang ... ```
-    const parts = content.split(/(```[\s\S]*?```)/g);
+    const parts = parseAiMessage(content);
 
     return parts.map((part, index) => {
-      if (part.startsWith("```") && part.endsWith("```")) {
-        const rawInner = part.slice(3, -3).replace(/\r\n/g, "\n");
-        const firstNl = rawInner.indexOf("\n");
-        let lang = "";
-        let code = rawInner;
-        if (firstNl !== -1) {
-          const header = rawInner.slice(0, firstNl).trim();
-          if (/^[a-zA-Z0-9_+#.-]+$/.test(header)) {
-            lang = header;
-            code = rawInner.slice(firstNl + 1);
-          }
-        }
-        code = code.replace(/^\n+|\n+$/g, "");
+      if (part.type === "code") {
+        const { lang, code } = part;
         const blockId = `${msgId}_b${index}`;
 
         return (
@@ -428,6 +485,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
               <span className="ai-code-lang">{lang || "code"}</span>
               <div className="ai-code-actions">
                 <button
+                  type="button"
                   className="ai-action-btn"
                   title="Copy code"
                   onClick={() => copyToClipboard(code, blockId)}
@@ -436,6 +494,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
                   <span>{copiedId === blockId ? "Copied" : "Copy"}</span>
                 </button>
                 <button
+                  type="button"
                   className="ai-action-btn"
                   title="Chạy lệnh trong Terminal"
                   onClick={() => runCommandInTerminal(code, blockId)}
@@ -444,6 +503,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
                   <span>{ranCmdId === blockId ? "Sent" : "Run in Terminal"}</span>
                 </button>
                 <button
+                  type="button"
                   className="ai-action-btn"
                   title="Lưu thành file và mở trong Workspace"
                   onClick={() => openSaveSnippetPrompt(code, blockId, lang)}
@@ -474,10 +534,11 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
                       }
                     }}
                   />
-                  <button className="ai-action-btn primary" onClick={() => void confirmSaveSnippet()}>
+                  <button type="button" className="ai-action-btn primary" onClick={() => void confirmSaveSnippet()}>
                     Save
                   </button>
                   <button
+                    type="button"
                     className="ai-action-btn"
                     onClick={() => {
                       setSavingBlock(null);
@@ -499,11 +560,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
       return (
         <div key={index} className="ai-text-part">
-          {part.split("\n").map((line, lIdx) => (
-            <p key={lIdx} style={{ margin: "4px 0" }}>
-              {line}
-            </p>
-          ))}
+          {renderTextBlocks(part.blocks, `${msgId}_t${index}`)}
         </div>
       );
     });
@@ -569,13 +626,26 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
             />
           </div>
           <div className="ai-config-field">
-            <label>API Key (để trống nếu dùng Ollama local):</label>
-            <input
-              type="password"
-              value={config.apiKey}
-              placeholder="sk-..."
-              onChange={(e) => setConfig({ ...config, apiKey: e.target.value })}
-            />
+            <label htmlFor={`ai-key-${panelKey}`}>API Key (để trống nếu dùng Ollama local):</label>
+            <div className="ai-key-input-row">
+              <input
+                id={`ai-key-${panelKey}`}
+                type={showApiKey ? "text" : "password"}
+                value={config.apiKey}
+                placeholder="sk-..."
+                onChange={(e) => setConfig({ ...config, apiKey: e.target.value })}
+              />
+              <button
+                type="button"
+                className="ai-key-toggle"
+                onClick={() => setShowApiKey((v) => !v)}
+                aria-label={showApiKey ? "Hide API key" : "Show API key"}
+                aria-pressed={showApiKey}
+                title={showApiKey ? "Hide API key" : "Show API key"}
+              >
+                {showApiKey ? <EyeOff size={14} /> : <Eye size={14} />}
+              </button>
+            </div>
             <span className="ai-config-hint">Key chỉ lưu trong phiên làm việc hiện tại.</span>
           </div>
           <div className="ai-config-field">
@@ -642,14 +712,28 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
               }
             }}
           />
-          <button
-            className="ai-send-btn"
-            disabled={!input.trim() || loading}
-            onClick={() => handleSend()}
-            title="Gửi (Enter)"
-          >
-            <Send size={14} />
-          </button>
+          {loading ? (
+            <button
+              type="button"
+              className="ai-send-btn cancel"
+              onClick={handleCancelRequest}
+              title="Stop request"
+              aria-label="Stop request"
+            >
+              <Square size={13} />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="ai-send-btn"
+              disabled={!input.trim()}
+              onClick={() => handleSend()}
+              title="Gửi (Enter)"
+              aria-label="Send prompt"
+            >
+              <Send size={14} />
+            </button>
+          )}
         </div>
       </div>
     </div>

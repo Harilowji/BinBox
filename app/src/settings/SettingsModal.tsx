@@ -82,7 +82,10 @@ export function SettingsModal({ onClose }: Props) {
   const setWeError = useBackgroundStore((s) => s.setWeError);
   const [page, setPage] = useState<Page>("display");
   const [logoMissing, setLogoMissing] = useState(false);
-  const [appVersion, setAppVersion] = useState("");
+  const [appVersion, setAppVersion] = useState("0.2.6");
+  const [devUpdateConfirm, setDevUpdateConfirm] = useState(false);
+  const [devUpdateStatus, setDevUpdateStatus] = useState<string | null>(null);
+  const devUpdateTimerRef = useRef<number | null>(null);
   const updateState = useAppUpdater((s) => s.state);
   const latestVersion = useAppUpdater((s) => s.latestVersion);
   const updateError = useAppUpdater((s) => s.error);
@@ -119,6 +122,7 @@ export function SettingsModal({ onClose }: Props) {
     return () => {
       window.cancelAnimationFrame(frame);
       if (closeTimer.current !== null) window.clearTimeout(closeTimer.current);
+      if (devUpdateTimerRef.current !== null) window.clearTimeout(devUpdateTimerRef.current);
       const returnTarget = returnFocusRef.current;
       if (returnTarget?.isConnected) returnTarget.focus({ preventScroll: true });
     };
@@ -140,7 +144,8 @@ export function SettingsModal({ onClose }: Props) {
   }, [opts.sysfetchLogoPath]);
 
   useEffect(() => {
-    getVersion().then(setAppVersion).catch(() => {});
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    getVersion().then((v) => v && setAppVersion(v)).catch(() => {});
   }, []);
 
   // Escape đóng popup — quy ước chung với Command Palette / menu chuột phải. Component
@@ -170,6 +175,36 @@ export function SettingsModal({ onClose }: Props) {
 
   const handleInstallUpdate = () => {
     void restartToUpdate();
+  };
+
+  const handleLaunchDevUpdate = () => {
+    if (!devUpdateConfirm) {
+      setDevUpdateConfirm(true);
+      setDevUpdateStatus("Click Confirm Push within 5s to run build + GitHub sync.");
+      if (devUpdateTimerRef.current !== null) window.clearTimeout(devUpdateTimerRef.current);
+      devUpdateTimerRef.current = window.setTimeout(() => {
+        devUpdateTimerRef.current = null;
+        setDevUpdateConfirm(false);
+        setDevUpdateStatus(null);
+      }, 5000);
+      return;
+    }
+
+    if (devUpdateTimerRef.current !== null) {
+      window.clearTimeout(devUpdateTimerRef.current);
+      devUpdateTimerRef.current = null;
+    }
+    setDevUpdateConfirm(false);
+
+    if (!("__TAURI_INTERNALS__" in window)) {
+      setDevUpdateStatus("Desktop runtime required to launch dev update.");
+      return;
+    }
+
+    setDevUpdateStatus("Launching dev update script...");
+    invoke("app_launch_dev_update").catch((err) => {
+      setDevUpdateStatus(`Failed to launch dev update: ${String(err)}`);
+    });
   };
 
   const active = PAGES.find((p) => p.id === page) ?? PAGES[0];
@@ -718,13 +753,13 @@ export function SettingsModal({ onClose }: Props) {
                   <ActionRow
                     icon={<Icon name="refresh" size={22} />}
                     label="1-Click Update & Push to GitHub"
-                    note="Tự động biên dịch bản mới, cập nhật app và đồng bộ commit lên GitHub."
-                    action="Cập nhật ngay"
-                    onClick={() => {
-                      invoke("app_launch_dev_update").catch((err) => {
-                        console.error("Failed to launch dev update:", err);
-                      });
-                    }}
+                    note={
+                      devUpdateStatus ??
+                      "Tự động biên dịch bản mới, cập nhật app và đồng bộ commit lên GitHub."
+                    }
+                    action={devUpdateConfirm ? "Confirm Push?" : "Cập nhật ngay"}
+                    danger={devUpdateConfirm}
+                    onClick={handleLaunchDevUpdate}
                   />
                 </Group>
 
@@ -843,12 +878,26 @@ function OptionCard({ icon, label, hint, active, onClick }: { icon: IconName; la
   );
 }
 
-function ActionRow({ icon, label, note, action, onClick }: { icon: ReactNode; label: string; note: string; action: string; onClick: () => void }) {
+function ActionRow({
+  icon,
+  label,
+  note,
+  action,
+  danger = false,
+  onClick,
+}: {
+  icon: ReactNode;
+  label: string;
+  note: string;
+  action: string;
+  danger?: boolean;
+  onClick: () => void;
+}) {
   return (
     <div className="set-item">
       <span className="set-item-icon">{icon}</span>
       <span className="set-copy"><span className="set-label">{label}</span><small>{note}</small></span>
-      <button className="set-btn" onClick={onClick}>{action}</button>
+      <button type="button" className={"set-btn" + (danger ? " danger" : "")} onClick={onClick}>{action}</button>
     </div>
   );
 }
