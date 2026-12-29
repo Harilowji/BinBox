@@ -28,6 +28,29 @@ impl Default for WatcherManager {
     }
 }
 
+/// Best-effort canonicalization that still resolves Windows 8.3 short names (e.g. `RUNNER~1`)
+/// and symlinked parent directories even after the target file or parent directory was deleted.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    let mut missing_tail = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            missing_tail.push(name.to_os_string());
+        }
+        if let Ok(mut base) = parent.canonicalize() {
+            for part in missing_tail.into_iter().rev() {
+                base.push(part);
+            }
+            return base;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
 fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
@@ -102,7 +125,8 @@ impl WatcherManager {
         let resolved = match Path::new(path).canonicalize() {
             Ok(canon) => Some(canon),
             Err(_) => {
-                let target_key = normalize_path_key(Path::new(path));
+                let best = canonicalize_best_effort(Path::new(path));
+                let target_key = normalize_path_key(&best);
                 inner
                     .watched_paths
                     .keys()
