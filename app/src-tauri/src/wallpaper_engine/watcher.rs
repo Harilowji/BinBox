@@ -2,16 +2,15 @@ use super::detector::{detect_we_dir, get_config_file};
 use super::parser::{parse_active_wallpaper, WeWallpaperInfo};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 use tauri::{AppHandle, Emitter, Manager, State};
 
 pub struct WeManager {
     watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
     is_active: Arc<AtomicBool>,
     last_info: Arc<Mutex<Option<WeWallpaperInfo>>>,
-    last_trigger: Arc<Mutex<Instant>>,
+    debounce_gen: Arc<AtomicU64>,
 }
 
 impl Default for WeManager {
@@ -20,7 +19,7 @@ impl Default for WeManager {
             watcher: Arc::new(Mutex::new(None)),
             is_active: Arc::new(AtomicBool::new(false)),
             last_info: Arc::new(Mutex::new(None)),
-            last_trigger: Arc::new(Mutex::new(Instant::now())),
+            debounce_gen: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -77,7 +76,7 @@ impl WeManager {
         if w_lock.is_none() {
             let app_handle = app.clone();
             let is_active = Arc::clone(&self.is_active);
-            let last_trigger = Arc::clone(&self.last_trigger);
+            let debounce_gen = Arc::clone(&self.debounce_gen);
             let last_info = Arc::clone(&self.last_info);
             let cfg_clone = config_path.clone();
             let cache_clone = cache_dir.clone();
@@ -105,28 +104,21 @@ impl WeManager {
                             });
 
                             if touches_config {
-                                // Debounce 250ms
-                                {
-                                    let mut trig = last_trigger
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if trig.elapsed().as_millis() < 250 {
-                                        return;
-                                    }
-                                    *trig = Instant::now();
-                                }
-
+                                // Trailing-edge debounce 160ms: mọi lần ghi liên tiếp đẩy lùi
+                                // hẹn giờ, đảm bảo luôn đọc được bản ghi cuối cùng của WE.
+                                let my_gen = debounce_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                let debounce_check = Arc::clone(&debounce_gen);
                                 let app_cloned = app_handle.clone();
                                 let cfg_cloned = cfg_clone.clone();
                                 let cache_cloned = cache_clone.clone();
                                 let last_info_cloned = Arc::clone(&last_info);
                                 let is_active_cloned = Arc::clone(&is_active);
 
-                                // Chạy I/O trên background thread không chặn main thread
                                 tauri::async_runtime::spawn_blocking(move || {
-                                    // Đợi một khoảng ngắn để Wallpaper Engine hoàn tất ghi file
-                                    std::thread::sleep(std::time::Duration::from_millis(80));
-                                    if !is_active_cloned.load(Ordering::SeqCst) {
+                                    std::thread::sleep(std::time::Duration::from_millis(160));
+                                    if !is_active_cloned.load(Ordering::SeqCst)
+                                        || debounce_check.load(Ordering::SeqCst) != my_gen
+                                    {
                                         return;
                                     }
 
@@ -233,9 +225,31 @@ pub fn we_set_active(
 }
 
 #[tauri::command]
-pub fn we_get_current(
+pub async fn we_get_current(
     app: AppHandle,
     state: State<'_, WeManager>,
 ) -> Result<Option<WeWallpaperInfo>, String> {
-    state.get_current(&app)
+    let last_info = Arc::clone(&state.last_info);
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(we_dir) = detect_we_dir() else {
+            if let Ok(mut lock) = last_info.lock() {
+                *lock = None;
+            }
+            return Ok(None);
+        };
+        let Some(config_path) = get_config_file(&we_dir) else {
+            if let Ok(mut lock) = last_info.lock() {
+                *lock = None;
+            }
+            return Ok(None);
+        };
+
+        let cache_dir = get_cache_dir(&app)?;
+        let info = parse_active_wallpaper(&config_path, &cache_dir).ok();
+        let mut lock = last_info.lock().map_err(|e| e.to_string())?;
+        *lock = info.clone();
+        Ok(info)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

@@ -35,13 +35,15 @@ export async function writeClipboardText(text: string): Promise<void> {
   if (!text) return;
   try {
     await invoke("app_clipboard_write_text", { text });
+    return;
   } catch {}
 
-  try {
-    if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-    }
-  } catch {}
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+
+  throw new Error("Clipboard write unavailable");
 }
 
 /** Kiểm tra OS Clipboard hiện có dữ liệu ảnh (PNG / DIB / Bitmap) hay không. */

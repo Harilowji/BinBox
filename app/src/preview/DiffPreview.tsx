@@ -1,3 +1,5 @@
+import { memo, useMemo, useState } from "react";
+
 type Props = {
   content: string;
 };
@@ -9,13 +11,18 @@ type DiffLine = {
   newNum?: number;
 };
 
-export function DiffPreview({ content }: Props) {
-  const lines = parseUnifiedDiff(content);
+const INITIAL_DIFF_LIMIT = 4000;
+
+export const DiffPreview = memo(function DiffPreview({ content }: Props) {
+  const [showAll, setShowAll] = useState(false);
+  const lines = useMemo(() => parseUnifiedDiff(content), [content]);
+  const truncated = !showAll && lines.length > INITIAL_DIFF_LIMIT;
+  const visibleLines = truncated ? lines.slice(0, INITIAL_DIFF_LIMIT) : lines;
 
   return (
     <div className="pv-diff">
       <div className="diff-table">
-        {lines.map((line, idx) => (
+        {visibleLines.map((line, idx) => (
           <div key={idx} className={`diff-row ${line.type}`}>
             <span className="diff-num old">{line.oldNum ?? ""}</span>
             <span className="diff-num new">{line.newNum ?? ""}</span>
@@ -26,34 +33,72 @@ export function DiffPreview({ content }: Props) {
           </div>
         ))}
       </div>
+      {truncated && (
+        <div className="diff-more">
+          <span>
+            Showing {INITIAL_DIFF_LIMIT.toLocaleString()} of {lines.length.toLocaleString()} lines
+          </span>
+          <button type="button" className="ai-action-btn" onClick={() => setShowAll(true)}>
+            Show remaining lines
+          </button>
+        </div>
+      )}
     </div>
   );
-}
+});
+
+const META_PREFIXES = [
+  "diff --git",
+  "index ",
+  "--- ",
+  "+++ ",
+  "new file mode ",
+  "deleted file mode ",
+  "old mode ",
+  "new mode ",
+  "rename from ",
+  "rename to ",
+  "copy from ",
+  "copy to ",
+  "similarity index ",
+  "dissimilarity index ",
+  "Binary files ",
+  "GIT binary patch",
+];
 
 function parseUnifiedDiff(diff: string): DiffLine[] {
   const rawLines = diff.split(/\r?\n/);
+  // Bỏ dòng rỗng thừa ở cuối do newline kết thúc file gây ra.
+  if (rawLines.length > 1 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
   const result: DiffLine[] = [];
   let oldLine = 1;
   let newLine = 1;
+  let inHunk = false;
 
   for (const line of rawLines) {
     if (line.startsWith("@@")) {
-      // Hunk header e.g. @@ -1,5 +1,6 @@
       const match = line.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
       if (match) {
         oldLine = parseInt(match[1], 10);
         newLine = parseInt(match[2], 10);
       }
+      inHunk = true;
       result.push({ type: "hunk", content: line });
       continue;
     }
 
     if (
-      line.startsWith("diff --git") ||
-      line.startsWith("index ") ||
-      line.startsWith("--- ") ||
-      line.startsWith("+++ ")
+      line.startsWith("\\ No newline") ||
+      META_PREFIXES.some((prefix) => line.startsWith(prefix))
     ) {
+      if (line.startsWith("diff --git")) inHunk = false;
+      result.push({ type: "meta", content: line });
+      continue;
+    }
+
+    if (!inHunk) {
       result.push({ type: "meta", content: line });
       continue;
     }

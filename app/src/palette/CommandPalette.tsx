@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import type { CommandItem } from "./commands";
 import { filterCommands } from "./filterCommands";
 import { Search, X } from "lucide-react";
+import { acquireSurfaceBlocker } from "../web/surfaceVisibility";
 
 type Props = {
   isOpen: boolean;
@@ -58,6 +59,21 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
     return () => window.clearTimeout(timer);
   }, [isOpen, mounted]);
 
+  // Giữ native WebView2 ẩn suốt cả thời gian exit animation (200ms) để không bị chớp đè lên palette.
+  useEffect(() => {
+    if (!mounted) return;
+    return acquireSurfaceBlocker("palette-mounted");
+  }, [mounted]);
+
+  const executeCommand = (cmd: CommandItem) => {
+    // Thực thi lệnh chủ động không được gọi `restoreFocus()` sau 200ms — nếu không
+    // focus sẽ bị giật ngược về panel cũ (hoặc kéo khỏi SettingsModal vừa mở).
+    restoreFocusPendingRef.current = false;
+    returnFocusRef.current = null;
+    cmd.action();
+    onClose();
+  };
+
   useEffect(() => {
     if (!isOpen && !mounted) restoreFocus();
   }, [isOpen, mounted]);
@@ -70,23 +86,33 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
     if (isOpen) {
       setQuery("");
       setSelectedIndex(0);
-      const frame = window.requestAnimationFrame(() => {
-        inputRef.current?.focus({ preventScroll: true });
-      });
-      return () => window.cancelAnimationFrame(frame);
     }
   }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !mounted) return;
+    inputRef.current?.focus({ preventScroll: true });
+    const frame = window.requestAnimationFrame(() => {
+      inputRef.current?.focus({ preventScroll: true });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isOpen, mounted]);
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [query]);
 
   useEffect(() => {
-    if (listRef.current) {
-      const selectedEl = listRef.current.children[selectedIndex] as HTMLElement | undefined;
-      if (selectedEl) {
-        selectedEl.scrollIntoView({ block: "nearest" });
-      }
+    const list = listRef.current;
+    if (!list) return;
+    const selectedEl = list.children[selectedIndex] as HTMLElement | undefined;
+    if (!selectedEl) return;
+    const top = selectedEl.offsetTop;
+    const bottom = top + selectedEl.offsetHeight;
+    if (top < list.scrollTop) {
+      list.scrollTop = top;
+    } else if (bottom > list.scrollTop + list.clientHeight) {
+      list.scrollTop = bottom - list.clientHeight;
     }
   }, [selectedIndex]);
 
@@ -120,8 +146,7 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
     } else if (e.key === "Enter") {
       e.preventDefault();
       if (filtered[selectedIndex]) {
-        filtered[selectedIndex].action();
-        onClose();
+        executeCommand(filtered[selectedIndex]);
       }
     } else if (e.key === "Escape") {
       e.preventDefault();
@@ -204,10 +229,7 @@ export function CommandPalette({ isOpen, onClose, commands }: Props) {
                 style={{ "--palette-order": idx } as CSSProperties}
                 role="option"
                 aria-selected={idx === selectedIndex}
-                onClick={() => {
-                  cmd.action();
-                  onClose();
-                }}
+                onClick={() => executeCommand(cmd)}
                 onMouseEnter={() => setSelectedIndex(idx)}
               >
                 <span className="palette-item-cat">{cmd.category}</span>

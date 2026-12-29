@@ -224,9 +224,24 @@ export function Titlebar({
                     else tabRefs.current.delete(t.id);
                   }}
                   role="tab"
+                  tabIndex={active ? 0 : -1}
                   aria-selected={active}
                   className={`tab-item ${active ? "active" : ""}`}
                   onClick={() => onSelectTab(t.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onSelectTab(t.id);
+                    } else if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                      e.preventDefault();
+                      const nextIdx = (idx + (e.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+                      const nextTab = tabs[nextIdx];
+                      if (nextTab) {
+                        onSelectTab(nextTab.id);
+                        tabRefs.current.get(nextTab.id)?.focus({ preventScroll: true });
+                      }
+                    }
+                  }}
                   onAuxClick={(e) => {
                     if (e.button !== 1 || tabs.length <= 1) return;
                     e.preventDefault();

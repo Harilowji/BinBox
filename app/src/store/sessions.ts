@@ -80,6 +80,8 @@ type SessionStore = {
   panels: Panel[];
   tree: Node | null;
   focused: string | null;
+  /** Khoá terminal gần nhất được focus trong workspace hiện tại (dùng cho AI "Run in Terminal"). */
+  lastFocusedTerminalKey: string | null;
   /** Chỉ khác `null` trong lúc thật sự đang kéo, không phải lúc mới bấm chuột. */
   drag: DragState | null;
   /** Chỉ dựng panel sau khi đã nạp xong state đã lưu, để khỏi spawn thừa một shell. */
@@ -152,10 +154,21 @@ const initialWorkspaces: Workspace[] = [
   },
 ];
 
+const isTerminalPanel = (p?: Panel | null) => !!p && (p.type === undefined || p.type === "terminal");
+
+const normalizeFileKey = (p?: string) => (p ? p.trim().replace(/\\/g, "/").toLowerCase() : "");
+
+const resolveLastTermKey = (panels: Panel[], focused: string | null, prev?: string | null): string | null => {
+  if (focused && isTerminalPanel(panels.find((p) => p.key === focused))) return focused;
+  if (prev && isTerminalPanel(panels.find((p) => p.key === prev))) return prev;
+  return panels.find((p) => isTerminalPanel(p))?.key ?? null;
+};
+
 export const useSessions = create<SessionStore>((set, get) => ({
   panels: [{ key: first, type: "terminal" }],
   tree: leaf(first),
   focused: first,
+  lastFocusedTerminalKey: first,
   drag: null,
   hydrated: false,
   workspaces: initialWorkspaces,
@@ -191,12 +204,14 @@ export const useSessions = create<SessionStore>((set, get) => ({
         tree: curWs.tree,
         panels: curWs.panels,
         focused: curWs.focused,
+        lastFocusedTerminalKey: resolveLastTermKey(curWs.panels, curWs.focused),
       });
     } else {
       set({
         tree,
         panels,
         focused,
+        lastFocusedTerminalKey: resolveLastTermKey(panels, focused),
         workspaces: [
           {
             id: defaultWsId,
@@ -229,6 +244,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
           tree: newTree,
           panels: [newPanel],
           focused: key,
+          lastFocusedTerminalKey: isTerminalPanel(newPanel) ? key : null,
           workspaces: nextWorkspaces,
         };
       });
@@ -260,6 +276,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
         panels: nextPanels,
         tree: nextTree,
         focused: key,
+        lastFocusedTerminalKey: isTerminalPanel(newPanel) ? key : s.lastFocusedTerminalKey,
         workspaces: nextWorkspaces,
       };
     });
@@ -267,32 +284,36 @@ export const useSessions = create<SessionStore>((set, get) => ({
   },
 
   openPreview: (path, dir = "row", mode = "auto") => {
-    const { panels, split, focus } = get();
-    const existing = panels.find((p) => p.type === "preview" && p.path === path);
+    const { panels, tree, split, createPanel, focus } = get();
+    const norm = normalizeFileKey(path);
+    const existing = panels.find((p) => p.type === "preview" && normalizeFileKey(p.path) === norm);
     if (existing) {
       focus(existing.key);
       return existing.key;
     }
+    if (!tree) return createPanel({ type: "preview", path, mode });
     return split(dir, { type: "preview", path, mode });
   },
 
   openWeb: (url, dir = "row") => {
-    const { panels, split, focus } = get();
+    const { panels, tree, split, createPanel, focus } = get();
     const existing = panels.find((p) => p.type === "web" && p.url === url);
     if (existing) {
       focus(existing.key);
       return existing.key;
     }
+    if (!tree) return createPanel({ type: "web", url });
     return split(dir, { type: "web", url });
   },
 
   openAi: (dir = "row") => {
-    const { panels, split, focus } = get();
+    const { panels, tree, split, createPanel, focus } = get();
     const existing = panels.find((p) => p.type === "ai");
     if (existing) {
       focus(existing.key);
       return existing.key;
     }
+    if (!tree) return createPanel({ type: "ai" });
     return split(dir, { type: "ai" });
   },
 
@@ -335,6 +356,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
         panels: nextPanels,
         tree,
         focused: nextFocused,
+        lastFocusedTerminalKey: resolveLastTermKey(nextPanels, nextFocused, s.lastFocusedTerminalKey),
         workspaces: nextWorkspaces,
       };
     }),
@@ -344,7 +366,12 @@ export const useSessions = create<SessionStore>((set, get) => ({
       const nextWorkspaces = s.workspaces.map((w) =>
         w.id === s.activeWorkspaceId ? { ...w, focused: key } : w,
       );
-      return { focused: key, workspaces: nextWorkspaces };
+      const targetPanel = s.panels.find((p) => p.key === key);
+      return {
+        focused: key,
+        lastFocusedTerminalKey: isTerminalPanel(targetPanel) ? key : s.lastFocusedTerminalKey,
+        workspaces: nextWorkspaces,
+      };
     }),
 
   move: (step) =>
@@ -353,7 +380,11 @@ export const useSessions = create<SessionStore>((set, get) => ({
       const nextWorkspaces = s.workspaces.map((w) =>
         w.id === s.activeWorkspaceId ? { ...w, focused: nextFocused } : w,
       );
-      return { focused: nextFocused, workspaces: nextWorkspaces };
+      return {
+        focused: nextFocused,
+        lastFocusedTerminalKey: resolveLastTermKey(s.panels, nextFocused, s.lastFocusedTerminalKey),
+        workspaces: nextWorkspaces,
+      };
     }),
 
   resize: (path, ratio) =>
@@ -472,6 +503,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
       tree: target.tree,
       panels: target.panels,
       focused: target.focused,
+      lastFocusedTerminalKey: resolveLastTermKey(target.panels, target.focused),
     });
   },
 
@@ -511,6 +543,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
       tree: newTree,
       panels: [newPanel],
       focused: newKey,
+      lastFocusedTerminalKey: isTerminalPanel(newPanel) ? newKey : null,
     });
     return id;
   },
@@ -528,6 +561,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
         tree: fallback.tree,
         panels: fallback.panels,
         focused: fallback.focused,
+        lastFocusedTerminalKey: resolveLastTermKey(fallback.panels, fallback.focused),
       });
     } else {
       set({ workspaces: nextWorkspaces });

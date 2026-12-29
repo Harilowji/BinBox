@@ -277,7 +277,7 @@ export function buildBrandScheme(o: ThemeOptions): DynamicScheme {
   return new DynamicScheme({
     sourceColorHct: white,
     variant: Variant.MONOCHROME,
-    contrastLevel: Math.max(0.15, o.contrast),
+    contrastLevel: Math.max(-0.5, Math.min(1, o.contrast)),
     isDark: o.dark,
     primaryPalette: TonalPalette.fromHueAndChroma(0, 0),
     secondaryPalette: TonalPalette.fromHueAndChroma(metallic.hue, 4),
@@ -399,7 +399,11 @@ export type AnsiColors = Record<string, string>;
  */
 export function ansiColors(s: DynamicScheme, o: ThemeOptions): AnsiColors {
   const seedHue = Hct.fromInt(s.sourceColorArgb).hue;
-  const baseChroma = Hct.fromInt(s.primaryPalette.tone(o.dark ? 80 : 40)).chroma * o.termChroma;
+  const primaryChroma = Hct.fromInt(s.primaryPalette.tone(o.dark ? 80 : 40)).chroma;
+  // Giữ màu ANSI có độ bão hoà rõ ràng ở chế độ Brand (chrome đơn sắc chroma=0) để
+  // git diff / log lỗi / syntax vẫn phân biệt màu sắc và slider ANSI Chroma/Harmonize hoạt động.
+  const floorChroma = o.colorSource === "wallpaper" && o.scheme === "Monochrome" ? 0 : 28;
+  const baseChroma = Math.max(floorChroma, primaryChroma) * o.termChroma;
   const [tNormal, tBright] = o.dark ? [72, 84] : [46, 58];
 
   const out: AnsiColors = {};

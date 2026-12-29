@@ -13,6 +13,7 @@ import {
 import { setSnapshot } from "./snapshot";
 import { HeroGlassDashboard } from "./HeroGlassDashboard";
 import { PanelErrorBoundary } from "../ui/PanelErrorBoundary";
+import { setSurfaceBlocker } from "../web/surfaceVisibility";
 
 // Terminal is the default view, while the auxiliary panels load on demand. This keeps the
 // initial renderer path smaller without changing the lifetime of already-open panels.
@@ -68,6 +69,12 @@ export function Tiles({ theme }: Props) {
   const hydrated = useSessions((s) => s.hydrated);
   const drag = useSessions((s) => s.drag);
   const createPanel = useSessions((s) => s.createPanel);
+
+  // Ẩn cửa sổ WebView2 native khi đang kéo thả panel để drop-indicator & drag-ghost hiển thị trên cùng.
+  useEffect(() => {
+    setSurfaceBlocker("modal", !!drag);
+    return () => setSurfaceBlocker("modal", false);
+  }, [drag]);
 
   // Theo dõi kích thước canvas. Toạ độ viewport phải cập nhật cả khi cửa sổ chỉ bị dời chỗ,
   // vì kéo thả quy đổi clientX/Y qua gốc này.
@@ -137,12 +144,9 @@ export function Tiles({ theme }: Props) {
     const map = new Map<string, Panel>();
     workspaces.forEach((w) => w.panels.forEach((p) => map.set(p.key, p)));
     panels.forEach((p) => map.set(p.key, p));
-    // Dọn các key đã bị đóng vĩnh viễn khỏi tập mounted/lastRects để tránh rò rỉ bộ nhớ theo thời gian.
+    // Dọn các key đã bị đóng khỏi tập mounted (giữ lastRects để ghost effect đọc khung cuối trước khi xoá).
     for (const key of mounted.current) {
       if (!map.has(key)) mounted.current.delete(key);
-    }
-    for (const key of lastRects.current.keys()) {
-      if (!map.has(key)) lastRects.current.delete(key);
     }
     return Array.from(map.values()).filter((p) => mounted.current.has(p.key));
   }, [workspaces, panels, layout]);
@@ -207,19 +211,32 @@ export function Tiles({ theme }: Props) {
   // một hình chữ nhật trống ở đúng khung cuối cùng của nó và cho hình đó co lại.
   const [ghosts, setGhosts] = useState<{ id: string; rect: Rect }[]>([]);
   const prevKeys = useRef<string[]>([]);
+  const ghostTimersRef = useRef<Set<number>>(new Set());
+  useEffect(() => () => {
+    for (const id of ghostTimersRef.current) window.clearTimeout(id);
+    ghostTimersRef.current.clear();
+  }, []);
   useEffect(() => {
     const now = allPanels.map((p) => p.key);
-    const gone = prevKeys.current.filter((k) => !now.includes(k));
+    const nowSet = new Set(now);
+    const gone = prevKeys.current.filter((k) => !nowSet.has(k));
     prevKeys.current = now;
     if (gone.length === 0) return;
     const born = gone
-      .map((k) => ({ id: k + ":" + Date.now(), rect: lastRects.current.get(k) }))
+      .map((k) => {
+        const rect = lastRects.current.get(k);
+        lastRects.current.delete(k);
+        return { id: `${k}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`, rect };
+      })
       .filter((g): g is { id: string; rect: Rect } => !!g.rect);
     if (born.length === 0) return;
     setGhosts((g) => [...g, ...born]);
     const ids = new Set(born.map((b) => b.id));
-    const t = setTimeout(() => setGhosts((g) => g.filter((x) => !ids.has(x.id))), 360);
-    return () => clearTimeout(t);
+    const timer = window.setTimeout(() => {
+      ghostTimersRef.current.delete(timer);
+      setGhosts((g) => g.filter((x) => !ids.has(x.id)));
+    }, 360);
+    ghostTimersRef.current.add(timer);
   }, [allPanels]);
 
   const rectOrder = useMemo(() => {
@@ -528,10 +545,13 @@ const Gutter = memo(function Gutter({ info }: { info: GutterInfo }) {
 
       const onMove = (ev: PointerEvent) => {
         if (ev.pointerId !== pointerId) return;
+        const span = info.dir === "row" ? info.parent.w : info.parent.h;
+        if (span <= 0) return;
         const r =
           info.dir === "row"
-            ? (ev.clientX - host.left - info.parent.x) / info.parent.w
-            : (ev.clientY - host.top - info.parent.y) / info.parent.h;
+            ? (ev.clientX - host.left - info.parent.x) / span
+            : (ev.clientY - host.top - info.parent.y) / span;
+        if (!Number.isFinite(r)) return;
         // Pointer events can arrive several times before the next paint. One layout update
         // per display frame is visually identical and avoids duplicate terminal reflows.
         scheduleRatio(r);

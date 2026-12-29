@@ -53,3 +53,4 @@ installer/
 # Internal Plans, Context & Local Documentation
 plans/
 PROJECT_CONTEXT.md
+graphify-out/

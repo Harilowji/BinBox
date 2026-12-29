@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Globe, Search } from "lucide-react";
+import { ArrowLeft, ArrowRight, ExternalLink, Globe, RotateCw, Search } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { safeListen } from "../utils/safeListen";
 import { useSessions } from "../store/sessions";
@@ -82,15 +82,17 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
   /** Điều hướng người dùng yêu cầu trước khi overlay kịp sẵn sàng; phát lại khi ready. */
   const pendingNav = useRef<string | null>(null);
 
-  // Palette/Settings đang mở thì overlay phải biến mất, cộng thêm lý do riêng của tile
-  // (không thuộc workspace hiện tại, đang trong animation chuyển workspace).
+  // Palette/Settings/Menu đang mở hoặc trang tải chậm (cần hiện banner Retry) thì ẩn overlay native.
   const shellBlocked = useSurfaceBlocked();
-  const hideSurface = suppressed || shellBlocked;
+  const hideSurface = suppressed || shellBlocked || loadState === "slow";
 
   const current = url ?? "";
+  const currentRef = useRef(current);
+  currentRef.current = current;
   const nativeReady = nativeState === "ready" && nativeLabel !== null;
-  /** Native không còn là đường đi thì iframe phải nhận lại luật "host này chặn nhúng". */
-  const useIframe = !nativeAvailable || nativeState === "failed" || nativeState === "parked";
+  /** Chỉ dùng iframe fallback khi không có native (Vite preview) hoặc native thật sự lỗi;
+   *  KHÔNG dựng iframe khi đang `starting` (tránh tải kép) hay khi `parked` (bảo toàn RAM). */
+  const useIframe = !nativeAvailable || nativeState === "failed";
   const wantsSurface = nativeAvailable && nativeState !== "failed" && nativeState !== "parked";
 
   const clearLoadTimer = useCallback(() => {
@@ -130,7 +132,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
   }, [current, nativeAvailable]);
 
   // Chrome phản ánh trang thật: URL, tiêu đề, loading và cả back/forward đều do WebView2
-  // báo lên, nên bấm link *bên trong* trang cũng cập nhật đúng.
+  // báo lên. Giữ `current` qua ref để đổi URL không hủy/đăng ký lại listener toàn cục.
   useEffect(() => {
     if (!nativeLabel) return;
     return subscribeNativeState(nativeLabel, (state) => {
@@ -141,11 +143,11 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
         clearLoadTimer();
         setLoadState("ready");
       }
-      if (state.url && state.url !== current) {
+      if (state.url && state.url !== currentRef.current) {
         updatePanel(panelKey, { url: state.url });
       }
     });
-  }, [nativeLabel, current, panelKey, updatePanel, clearLoadTimer]);
+  }, [nativeLabel, panelKey, updatePanel, clearLoadTimer]);
 
   const openExternal = (
     target = current || normalizeWebInput(input) || "https://duckduckgo.com/",
@@ -183,9 +185,16 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
   // là bấy nhiêu renderer WebView2 sống song song.
   useEffect(() => {
     if (!wantsSurface || !current) return;
-    claimSurfaceSlot(panelKey, () => setNativeState("parked"));
+    claimSurfaceSlot(panelKey, () => {
+      setNativeState("parked");
+      setNativeLabel(null);
+      setNative(null);
+      pendingNav.current = null;
+      clearLoadTimer();
+      setLoadState("idle");
+    });
     return () => releaseSurfaceSlot(panelKey);
-  }, [panelKey, wantsSurface, current]);
+  }, [panelKey, wantsSurface, current, clearLoadTimer]);
 
   useEffect(() => {
     if (focused) touchSurfaceSlot(panelKey);
@@ -241,13 +250,20 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
     setInput(normalized);
     if (pushHistory) setHistory((state) => pushWebHistory(state, normalized));
 
-    if (nativeAvailable && nativeState !== "failed") {
+    if (wantsSurface) {
       if (nativeReady && nativeLabel) {
         // Overlay đã tồn tại: điều hướng tại chỗ, không dựng lại cửa sổ.
         navigateNative(nativeLabel, normalized).catch((error) => failNative(String(error)));
       } else {
         pendingNav.current = normalized;
       }
+      if (normalized !== current) updatePanel(panelKey, { url: normalized });
+      return;
+    }
+
+    if (nativeState === "parked") {
+      setNativeState("starting");
+      pendingNav.current = normalized;
       if (normalized !== current) updatePanel(panelKey, { url: normalized });
       return;
     }
@@ -290,33 +306,28 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
     {
       id: "back",
       label: "Back",
-      icon: <path d="M15 18l-6-6 6-6" />,
+      icon: <ArrowLeft size={12} />,
       onClick: () => goRelative(-1),
       disabled: !canGoBack,
     },
     {
       id: "fwd",
       label: "Forward",
-      icon: <path d="M9 18l6-6-6-6" />,
+      icon: <ArrowRight size={12} />,
       onClick: () => goRelative(1),
       disabled: !canGoForward,
     },
     {
       id: "reload",
       label: "Reload",
-      icon: (
-        <>
-          <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-          <path d="M21 3v6h-6" />
-        </>
-      ),
+      icon: <RotateCw size={12} />,
       onClick: reloadCurrent,
       inline: true,
     },
     {
       id: "external",
       label: "Open in external browser",
-      icon: <path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" />,
+      icon: <ExternalLink size={12} />,
       onClick: () => openExternal(),
       inline: true,
     },
@@ -373,7 +384,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
                 onFocus={() => focusPanel(panelKey)}
               />
             )}
-            {!nativeReady && (
+            {useIframe && (
               <iframe
                 key={"fallback-" + current + "#" + nonce}
                 src={current}
@@ -381,7 +392,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
                 aria-busy={loadState === "loading"}
                 onFocus={() => focusPanel(panelKey)}
                 onLoad={() => {
-                  if (nativeAvailable && nativeState !== "failed") return;
+                  if (!useIframe) return;
                   clearLoadTimer();
                   setLoadState("ready");
                 }}

@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { useBackgroundStore, type WeWallpaperInfo } from "../store/settings";
-import { setCustomWallpaper } from "../theme/useTheme";
+import { setCustomWallpaper, useDesktopWallpaper, useThemeStore } from "../theme/useTheme";
 import { safeListen } from "../utils/safeListen";
 
 export function BackgroundLayer() {
@@ -23,7 +23,21 @@ export function BackgroundLayer() {
     let disposeChange: (() => void) | null = null;
 
     if (mode === "wallpaper_engine") {
-      // Bật tiến trình giám sát native trong Rust
+      // Đăng ký listener TRƯỚC khi gọi `we_set_active(true)` để không bỏ lỡ phát sóng ban đầu
+      // và tránh gọi song song `we_get_current()` gây race file cache.
+      disposePalette = safeListen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
+        if (cancelled) return;
+        setWeInfo(event.payload);
+        setWeConnected(true);
+        setWeError(null);
+      });
+
+      disposeChange = safeListen<WeWallpaperInfo>("wallpaper-engine:changed", (event) => {
+        if (cancelled) return;
+        setWeInfo(event.payload);
+        setWeConnected(true);
+      });
+
       invoke("we_set_active", { active: true })
         .then(() => {
           if (cancelled) return;
@@ -35,51 +49,14 @@ export function BackgroundLayer() {
           setWeConnected(false);
           setWeError(String(err));
         });
-
-      // Lấy trạng thái hiện tại ngay lập tức
-      invoke<WeWallpaperInfo | null>("we_get_current")
-        .then((info) => {
-          if (cancelled) return;
-          if (info) {
-            setWeInfo(info);
-            setWeConnected(true);
-            if (useBackgroundStore.getState().background.weSyncColors) {
-              const thumb = info.thumbnail_path || (!info.is_video ? info.media_path : null);
-              if (thumb) {
-                void setCustomWallpaper(thumb);
-              }
-            }
-          } else {
-            setWeInfo(null);
-          }
-        })
-        .catch((err) => {
-          if (cancelled) return;
-          setWeError(String(err));
-        });
-
-      // Lắng nghe sự kiện cập nhật từ Rust notify watcher (race-free)
-      disposePalette = safeListen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
-        if (cancelled) return;
-        const info = event.payload;
-        setWeInfo(info);
-        setWeConnected(true);
-        if (useBackgroundStore.getState().background.weSyncColors) {
-          const thumb = info.thumbnail_path || (!info.is_video ? info.media_path : null);
-          if (thumb) {
-            void setCustomWallpaper(thumb);
-          }
-        }
-      });
-
-      disposeChange = safeListen<WeWallpaperInfo>("wallpaper-engine:changed", (event) => {
-        if (cancelled) return;
-        setWeInfo(event.payload);
-        setWeConnected(true);
-      });
     } else {
       // Hủy tiến trình giám sát trong Rust ngay lập tức để duy trì 0.0% CPU
       invoke("we_set_active", { active: false }).catch(() => {});
+      // Nếu rời Wallpaper Engine và wallpaperPath còn trỏ vào cache WE thì khôi phục về mặc định.
+      const currentWp = useThemeStore.getState().opts.wallpaperPath;
+      if (currentWp && /we_cache/i.test(currentWp)) {
+        void useDesktopWallpaper();
+      }
     }
 
     return () => {
@@ -96,7 +73,7 @@ export function BackgroundLayer() {
     if (mode !== "wallpaper_engine" || !weSyncColors || !weInfo) return;
     const thumb = weInfo.thumbnail_path || (!weInfo.is_video ? weInfo.media_path : null);
     if (thumb) {
-      void setCustomWallpaper(thumb);
+      void setCustomWallpaper(thumb, true);
     }
   }, [mode, weSyncColors, weInfo]);
 
@@ -107,6 +84,9 @@ export function BackgroundLayer() {
     }
 
     let cancelled = false;
+    if (document.hidden || !document.hasFocus()) {
+      videoRef.current?.pause();
+    }
     const handleFocus = () => {
       if (cancelled) return;
       videoRef.current?.play().catch(() => {});

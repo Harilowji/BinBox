@@ -25,8 +25,26 @@ export function registerFileLinkProvider(
       const text = line.translateToString(true);
       const links: ILink[] = [];
 
-      const addLink = (start: number, target: string, activate: (event: MouseEvent, value: string) => void) => {
-        const end = start + target.length - 1;
+      // Quy đổi chỉ số UTF-16 trong `text` sang cột cell 1-indexed trong xterm buffer
+      // (xử lý chính xác ký tự rộng CJK / emoji 2 cột).
+      const charToCol: number[] = [];
+      let colCursor = 1;
+      for (let i = 0; i < line.length; i++) {
+        const cell = line.getCell(i);
+        const width = cell ? cell.getWidth() : 1;
+        if (width === 0) continue;
+        const chars = cell?.getChars() || " ";
+        for (let k = 0; k < chars.length; k++) {
+          charToCol.push(colCursor);
+        }
+        colCursor += width;
+      }
+      const toCol = (idx: number) =>
+        idx < charToCol.length ? charToCol[idx] : colCursor + Math.max(0, idx - charToCol.length);
+
+      const addLink = (startIdx: number, target: string, activate: (event: MouseEvent, value: string) => void) => {
+        const start = toCol(startIdx);
+        const end = Math.max(start, toCol(startIdx + target.length - 1));
         links.push({
           range: {
             start: { x: start, y: bufferLineNumber },
@@ -45,7 +63,7 @@ export function registerFileLinkProvider(
       while ((urlMatch = URL_REGEX.exec(text)) !== null) {
         const target = urlMatch[0].replace(/[),;.!?]+$/, "");
         if (!target) continue;
-        addLink(urlMatch.index + 1, target, (event, value) => {
+        addLink(urlMatch.index, target, (event, value) => {
           if (!event.ctrlKey && !event.metaKey) return;
           onOpenUrl(value);
         });
@@ -60,13 +78,15 @@ export function registerFileLinkProvider(
         const cleanMatch = rawMatch.replace(/[):,;."']+$/, "");
         if (!cleanMatch || cleanMatch.length < 2) continue;
 
-        const startX = match.index + 1; // xterm buffer positions are 1-indexed
+        const startX = toCol(match.index);
+        const endX = Math.max(startX, toCol(match.index + cleanMatch.length - 1));
         const overlapsUrl = links.some((link) =>
-          startX <= link.range.end.x && startX + cleanMatch.length - 1 >= link.range.start.x,
+          startX <= link.range.end.x && endX >= link.range.start.x,
         );
         if (overlapsUrl) continue;
 
-        addLink(startX, cleanMatch, async (_event: MouseEvent, targetText: string) => {
+        addLink(match.index, cleanMatch, async (event: MouseEvent, targetText: string) => {
+            if (!event.ctrlKey && !event.metaKey) return;
             try {
               // The terminal stays mounted while CWD changes, so resolve relative links
               // from the current directory instead of the one it started in.

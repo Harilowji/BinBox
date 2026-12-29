@@ -98,6 +98,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
   const panelVisibleRef = useRef(opts.panelVisible !== false);
   const flushRef = useRef<() => void>(() => {});
   const sendBytesRef = useRef<(bytes: number[]) => void>(() => {});
+  const refitRef = useRef<() => void>(() => {});
   const termRef = useRef<Terminal | null>(null);
   const trackerRef = useRef<Osc133Tracker | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
@@ -118,7 +119,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       fontFamily:
         opts.fontFamily ??
         '"CaskaydiaCove Nerd Font","Cascadia Mono",Consolas,monospace',
-      fontSize: opts.fontSize ?? 15,
+      fontSize: opts.fontSize ?? 13,
       lineHeight: 1.2,
       letterSpacing: 0,
       cursorBlink: true,
@@ -278,6 +279,29 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     let lastSentCols = cols;
     let lastSentRows = rows;
 
+    let queuedDrainTimer: ReturnType<typeof setTimeout> | null = null;
+    const encodeRunCommand = (cmd: string): Uint8Array => {
+      const normalized = cmd.replace(/\r\n/g, "\n").trim();
+      // Lệnh nhiều dòng dùng bracketed paste để PSReadLine nhận sạch trước khi thực thi.
+      const payload = normalized.includes("\n")
+        ? `\x1b[200~${normalized}\x1b[201~\r`
+        : `${normalized}\r`;
+      return new TextEncoder().encode(payload);
+    };
+
+    const drainQueuedCommands = () => {
+      const key = panelKeyRef.current;
+      if (!key || disposed || id === null) return;
+      const queued = queuedPanelCommands.get(key);
+      if (!queued || queued.length === 0) return;
+      queuedPanelCommands.delete(key);
+      for (const cmd of queued) {
+        const cmdBytes = encodeRunCommand(cmd);
+        for (let i = 0; i < cmdBytes.length; i++) pendingIn.push(cmdBytes[i]);
+      }
+      flush();
+    };
+
     // Outside Tauri (e.g. Vite browser preview), `@tauri-apps/api/core`'s `Channel` throws
     // synchronously in its constructor because `__TAURI_INTERNALS__` is absent. Guard here so
     // opening a Terminal tile never crashes the React tree.
@@ -290,6 +314,11 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       const channel = new Channel<ArrayBuffer>();
       channel.onmessage = (buf) => {
         const data = new Uint8Array(buf);
+        // Frame 0-byte từ Rust báo EOF tức thì khi shell kết thúc (thay thế poll 1Hz).
+        if (data.byteLength === 0) {
+          if (!disposed) setState("exited");
+          return;
+        }
         if (!imageAddonPromise && containsImageProtocol(data, imageProtocolStates)) {
           imageAddonPromise = import("@xterm/addon-image")
             .then(({ ImageAddon }) => {
@@ -338,6 +367,13 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
             lastSentRows = term.rows;
             lastSentCols = term.cols;
             invoke("pty_resize", { sessionId: newId, rows: term.rows, cols: term.cols }).catch(() => {});
+          }
+          // Đợi prompt PowerShell khởi tạo xong trước khi xả lệnh đang chờ (fallback 650ms).
+          if (panelKeyRef.current && queuedPanelCommands.has(panelKeyRef.current)) {
+            queuedDrainTimer = setTimeout(() => {
+              queuedDrainTimer = null;
+              drainQueuedCommands();
+            }, 650);
           }
           // Chỉ panel đang được chọn mới giành con trỏ, nếu không panel mount sau cùng
           // sẽ cướp focus của panel user vừa bấm vào.
@@ -400,21 +436,22 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       // debounced PTY resize so the shell itself is not redrawn for every pixel moved.
       if (!disposed && resizeFrame === null) resizeFrame = requestAnimationFrame(fitAtNextFrame);
     };
+    refitRef.current = handleResize;
 
     visibilityHandlerRef.current = (visible) => {
+      const effectiveVisible = visible && !document.hidden;
       if (webglReleaseTimer) {
         clearTimeout(webglReleaseTimer);
         webglReleaseTimer = null;
       }
-      if (visible) {
+      if (effectiveVisible) {
         attachWebgl();
         handleResize();
         term.refresh(0, Math.max(0, term.rows - 1));
         return;
       }
 
-      // Đợi animation chuyển workspace hoàn tất rồi mới trả GPU texture. PTY vẫn chạy,
-      // nên khi quay lại chỉ cần gắn renderer mới chứ không khởi động lại terminal.
+      // Đợi animation chuyển workspace hoặc thu nhỏ cửa sổ xong rồi mới trả GPU texture.
       webglReleaseTimer = setTimeout(() => {
         const gl = webglRef.current;
         if (!gl) return;
@@ -423,17 +460,16 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       }, HIDDEN_WEBGL_RELEASE_MS);
     };
 
+    const onVisibilityChange = () => {
+      visibilityHandlerRef.current(panelVisibleRef.current);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     const ro = new ResizeObserver(() => {
       handleResize();
     });
     ro.observe(host.current);
     window.addEventListener("resize", handleResize);
-
-    const poll = setInterval(async () => {
-      if (disposed || id === null || !panelVisibleRef.current) return;
-      const alive = await invoke<boolean>("pty_alive", { sessionId: id }).catch(() => true);
-      if (!disposed && !alive) setState("exited");
-    }, 1000);
 
     // Cố ý KHÔNG dùng `term.onTitleChange` (OSC 0/2) để đặt tên panel: ConPTY khởi động
     // với tiêu đề console *thừa kế từ tiến trình cha*, nên panel vừa mở đã mang một cái
@@ -446,6 +482,13 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       },
       (cmd) => {
         if (!disposed) setRunning(cmd);
+      },
+      () => {
+        if (queuedDrainTimer) {
+          clearTimeout(queuedDrainTimer);
+          queuedDrainTimer = null;
+        }
+        drainQueuedCommands();
       },
     );
     trackerRef.current = tracker;
@@ -537,15 +580,15 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
           }
         }
 
-        // Ctrl+A / Ctrl+Shift+A: Chọn tất cả nội dung trong terminal.
-        if (e.ctrlKey && !e.altKey && isKey("a", 65)) {
+        // Ctrl+Shift+A: Chọn tất cả nội dung trong terminal (nhường Ctrl+A thường cho readline/vim/tmux).
+        if (e.ctrlKey && e.shiftKey && !e.altKey && isKey("a", 65)) {
           term.selectAll();
           e.preventDefault();
           return false;
         }
 
-        // Ctrl+L: Xóa trắng màn hình terminal.
-        if (e.ctrlKey && !e.altKey && !e.shiftKey && isKey("l", 76)) {
+        // Ctrl+Shift+L: Xóa scrollback terminal (nhường Ctrl+L thường cho shell redraw).
+        if (e.ctrlKey && e.shiftKey && !e.altKey && isKey("l", 76)) {
           term.clear();
           e.preventDefault();
           return false;
@@ -578,7 +621,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
       if (!custom.detail?.cmd) return;
       if (custom.detail.panelKey && custom.detail.panelKey !== panelKeyRef.current) return;
       if (!custom.detail.panelKey && !panelVisibleRef.current) return;
-      const cmdBytes = new TextEncoder().encode(custom.detail.cmd + "\r");
+      const cmdBytes = encodeRunCommand(custom.detail.cmd);
       for (let i = 0; i < cmdBytes.length; i++) pendingIn.push(cmdBytes[i]);
       flush();
     };
@@ -587,30 +630,24 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     const activePanelKey = panelKeyRef.current;
     if (activePanelKey) {
       mountedPtyPanels.add(activePanelKey);
-      const queued = queuedPanelCommands.get(activePanelKey);
-      if (queued && queued.length > 0) {
-        queuedPanelCommands.delete(activePanelKey);
-        for (const cmd of queued) {
-          const cmdBytes = new TextEncoder().encode(cmd + "\r");
-          for (let i = 0; i < cmdBytes.length; i++) pendingIn.push(cmdBytes[i]);
-        }
-        flush();
-      }
     }
 
     return () => {
       disposed = true;
       if (activePanelKey) {
         mountedPtyPanels.delete(activePanelKey);
-        queuedPanelCommands.delete(activePanelKey);
+        // Chỉ xóa hàng đợi lệnh nếu session thật sự đã spawn (tránh React StrictMode mount #1 xóa mất lệnh trước mount #2).
+        if (id !== null) queuedPanelCommands.delete(activePanelKey);
       }
+      if (queuedDrainTimer) clearTimeout(queuedDrainTimer);
       if (webglReleaseTimer) clearTimeout(webglReleaseTimer);
       if (webglRefreshTimer) clearTimeout(webglRefreshTimer);
       if (initialFitFrame !== null) cancelAnimationFrame(initialFitFrame);
       if (flushFrame !== null) cancelAnimationFrame(flushFrame);
       if (flushTimer) clearTimeout(flushTimer);
       visibilityHandlerRef.current = () => undefined;
-      clearInterval(poll);
+      refitRef.current = () => {};
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       ro.disconnect();
       window.removeEventListener("resize", handleResize);
       window.removeEventListener("binbox:run-command", onRunCommand);
@@ -651,7 +688,10 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
   }, [opts.scrollback]);
 
   useEffect(() => {
-    if (termRef.current && opts.fontSize) termRef.current.options.fontSize = opts.fontSize;
+    if (termRef.current && opts.fontSize) {
+      termRef.current.options.fontSize = opts.fontSize;
+      refitRef.current();
+    }
   }, [opts.fontSize]);
 
   useEffect(() => {

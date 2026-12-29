@@ -42,7 +42,8 @@ export const ROOT_EDGE = 26;
  */
 export const MIN_PANEL = 140;
 
-const clamp = (r: number) => Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, r));
+const clamp = (r: number) =>
+  Number.isFinite(r) ? Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, r)) : 0.5;
 
 /** Vị trí cắt tính bằng px, đã chặn hai đầu. Khung quá nhỏ để chặn thì chia đôi. */
 const clampPx = (v: number, avail: number) =>

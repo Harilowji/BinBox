@@ -1,4 +1,4 @@
-import React from "react";
+import React, { memo, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 function safeMarkdownHref(raw: string): string | null {
@@ -19,15 +19,15 @@ type Props = {
   content: string;
 };
 
-export function MarkdownPreview({ content }: Props) {
-  const elements = parseMarkdown(content);
+export const MarkdownPreview = memo(function MarkdownPreview({ content }: Props) {
+  const elements = useMemo(() => parseMarkdown(content), [content]);
 
   return (
     <div className="pv-markdown">
       <div className="md">{elements}</div>
     </div>
   );
-}
+});
 
 function parseMarkdown(text: string): React.ReactNode[] {
   const lines = text.split(/\r?\n/);

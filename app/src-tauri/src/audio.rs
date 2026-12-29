@@ -4,8 +4,7 @@
 //! ghi âm ra đĩa. Frontend chỉ nhận 64 giá trị biên độ đã lượng tử hoá để dựng sóng ASCII.
 
 use serde::Serialize;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const BARS: usize = 64;
 const HEIGHT: u8 = 8;
@@ -26,8 +25,46 @@ pub struct AudioLevels {
     pub levels: Vec<u8>,
 }
 
+struct ActiveGate {
+    count: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl ActiveGate {
+    fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        if active {
+            *guard = guard.saturating_add(1);
+            self.cv.notify_all();
+        } else {
+            *guard = guard.saturating_sub(1);
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        *self.count.lock().unwrap_or_else(|e| e.into_inner()) > 0
+    }
+
+    /// Blocks in kernel sleep (0 wakeups/sec) while no consumer is mounted/focused.
+    fn wait_until_active(&self) {
+        let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        drop(self.cv.wait_while(guard, |c| *c == 0));
+    }
+}
+
 static STATE: OnceLock<Arc<Mutex<AudioState>>> = OnceLock::new();
-static AUDIO_CONSUMERS: AtomicUsize = AtomicUsize::new(0);
+static AUDIO_GATE: OnceLock<ActiveGate> = OnceLock::new();
+
+fn audio_gate() -> &'static ActiveGate {
+    AUDIO_GATE.get_or_init(ActiveGate::new)
+}
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,7 +80,11 @@ struct MediaState {
 }
 
 static MEDIA_STATE: OnceLock<Arc<Mutex<MediaState>>> = OnceLock::new();
-static MEDIA_CONSUMERS: AtomicUsize = AtomicUsize::new(0);
+static MEDIA_GATE: OnceLock<ActiveGate> = OnceLock::new();
+
+fn media_gate() -> &'static ActiveGate {
+    MEDIA_GATE.get_or_init(ActiveGate::new)
+}
 
 fn state() -> Arc<Mutex<AudioState>> {
     STATE
@@ -64,57 +105,27 @@ pub fn audio_levels() -> AudioLevels {
 }
 
 /// Audio capture is only useful while a visible sysfetch waveform is mounted. A reference
-/// count keeps multiple panels safe while allowing the capture worker to sleep otherwise.
+/// count keeps multiple panels safe while parking the capture worker on a Condvar otherwise.
 #[tauri::command]
 pub fn audio_set_active(active: bool) {
+    audio_gate().set_active(active);
     if active {
-        AUDIO_CONSUMERS.fetch_add(1, Ordering::Relaxed);
         let _ = state();
-        return;
-    }
-
-    let mut current = AUDIO_CONSUMERS.load(Ordering::Relaxed);
-    while current != 0 {
-        match AUDIO_CONSUMERS.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return,
-            Err(next) => current = next,
-        }
     }
 }
 
 fn audio_is_active() -> bool {
-    AUDIO_CONSUMERS.load(Ordering::Relaxed) > 0
+    audio_gate().is_active()
 }
 
 /// WinRT media enumeration is only needed while a visible sysfetch panel can show it.
 #[tauri::command]
 pub fn media_set_active(active: bool) {
-    if active {
-        MEDIA_CONSUMERS.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-
-    let mut current = MEDIA_CONSUMERS.load(Ordering::Relaxed);
-    while current != 0 {
-        match MEDIA_CONSUMERS.compare_exchange_weak(
-            current,
-            current - 1,
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => return,
-            Err(next) => current = next,
-        }
-    }
+    media_gate().set_active(active);
 }
 
 fn media_is_active() -> bool {
-    MEDIA_CONSUMERS.load(Ordering::Relaxed) > 0
+    media_gate().is_active()
 }
 
 /// Metadata lấy từ Windows media session (Spotify, trình duyệt, MusicBee, ...).
@@ -146,7 +157,7 @@ fn media_forever(state: Arc<Mutex<MediaState>>) {
     }
     loop {
         if !media_is_active() {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            media_gate().wait_until_active();
             continue;
         }
         let next = current_media().ok().flatten();
@@ -223,7 +234,7 @@ fn capture_forever(state: Arc<Mutex<AudioState>>) {
     loop {
         if !audio_is_active() {
             set_levels(&state, [0; BARS]);
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            audio_gate().wait_until_active();
             continue;
         }
         // Ví dụ đổi thiết bị phát hoặc audio service vừa restart: mở lại sau một nhịp,

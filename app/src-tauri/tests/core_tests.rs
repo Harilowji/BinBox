@@ -1,6 +1,7 @@
+use app_lib::ai_proxy::parse_local_chat_endpoint;
 use app_lib::fs_cmd::{
     fs_list_dir, fs_read_text, fs_resolve_path, fs_stat, fs_write_text, validate_external_target,
-    validate_reveal_target,
+    validate_reveal_target, validate_write_path,
 };
 use app_lib::pty::session::{utf8_safe_prefix_len, Utf8StreamSplitter};
 use app_lib::pty::PtyManager;
@@ -246,4 +247,29 @@ fn security_hardening_guards_updater_dropped_files_fs_and_we_parser() {
     assert!(info.thumbnail_path.is_none());
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_ai_proxy_endpoint_normalization_and_write_path_guards() {
+    // 1. Local AI proxy accepts localhost / 127.0.0.1 / ::1 and normalizes /v1/chat/completions
+    let ep1 = parse_local_chat_endpoint("http://localhost:1234/v1").unwrap();
+    assert_eq!(ep1.port, 1234);
+    assert_eq!(ep1.path, "/v1/chat/completions");
+
+    let ep2 = parse_local_chat_endpoint("http://127.0.0.1:1234").unwrap();
+    assert_eq!(ep2.path, "/v1/chat/completions");
+
+    let ep3 = parse_local_chat_endpoint("http://localhost:1234/v1/chat/completions").unwrap();
+    assert_eq!(ep3.path, "/v1/chat/completions");
+
+    // Non-loopback or non-http endpoints must be rejected by the local proxy
+    assert!(parse_local_chat_endpoint("https://api.openai.com/v1").is_err());
+    assert!(parse_local_chat_endpoint("http://192.168.1.10:1234/v1").is_err());
+    assert!(parse_local_chat_endpoint("file:///etc/passwd").is_err());
+
+    // 2. fs_write_text rejects UNC, ADS, and control characters
+    assert!(validate_write_path(r"\\attacker\share\pwn.txt").is_err());
+    assert!(validate_write_path(r"C:\Temp\note.txt:evil").is_err());
+    assert!(validate_write_path("C:\\Temp\\bad\0.txt").is_err());
+    assert!(validate_write_path(r"C:\Temp\ok.txt").is_ok());
 }

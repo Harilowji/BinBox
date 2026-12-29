@@ -1,6 +1,6 @@
 [package]
 name = "app"
-version = "0.2.6"
+version = "0.2.7"
 description = "BinBox Studio - Modern Tiling Workspace for Developers & AI Agents"
 authors = ["Shadow"]
 edition = "2021"
@@ -12,7 +12,7 @@ edition = "2021"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "app_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

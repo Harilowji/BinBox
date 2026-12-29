@@ -9,28 +9,56 @@ const BARS_COUNT = 36;
 
 export function AudioVisualizer({ active = true }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const leftFillRef = useRef<HTMLDivElement | null>(null);
+  const rightFillRef = useRef<HTMLDivElement | null>(null);
+  const leftValRef = useRef<HTMLSpanElement | null>(null);
+  const rightValRef = useRef<HTMLSpanElement | null>(null);
   const [mode, setMode] = useState<"cava" | "wave" | "dual">("dual");
-  const [stereoL, setStereoL] = useState(65);
-  const [stereoR, setStereoR] = useState(72);
   const [bpm] = useState(128);
 
   useEffect(() => {
     if (!active) return;
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
-    let animId: number;
+    let animId: number | null = null;
     let time = 0;
 
-    // State for bar heights and peak hold/fall
+    // Cache CSS palette tokens instead of calling getComputedStyle() 60 times/sec.
+    const readPalette = () => {
+      const style = getComputedStyle(document.documentElement);
+      return {
+        primary: style.getPropertyValue("--ui-primary").trim() || "#7ba4ff",
+        tertiary: style.getPropertyValue("--ui-tertiary").trim() || "#9cd0ff",
+        secondary: style.getPropertyValue("--ui-secondary").trim() || "#89b4fa",
+        onSurfaceVariant: style.getPropertyValue("--ui-on-surface-variant").trim() || "#a6adc8",
+      };
+    };
+    let palette = readPalette();
+    let frameCount = 0;
+
     const heights = new Array(BARS_COUNT).fill(0);
     const peaks = new Array(BARS_COUNT).fill(0);
     const peakSpeeds = new Array(BARS_COUNT).fill(0);
 
+    const stopLoop = () => {
+      if (animId !== null) {
+        cancelAnimationFrame(animId);
+        animId = null;
+      }
+    };
+
     const render = () => {
+      animId = null;
+      if (document.hidden || !document.hasFocus()) return;
+
       time += 0.035;
+      frameCount += 1;
+      if (frameCount % 90 === 0) palette = readPalette();
+
       const width = canvas.width;
       const height = canvas.height;
       if (width === 0 || height === 0) {
@@ -39,15 +67,8 @@ export function AudioVisualizer({ active = true }: Props) {
       }
 
       ctx.clearRect(0, 0, width, height);
+      const { primary, tertiary, secondary, onSurfaceVariant } = palette;
 
-      // Read computed primary and tertiary colors from DOM
-      const style = getComputedStyle(document.documentElement);
-      const primary = style.getPropertyValue("--ui-primary").trim() || "#7ba4ff";
-      const tertiary = style.getPropertyValue("--ui-tertiary").trim() || "#9cd0ff";
-      const secondary = style.getPropertyValue("--ui-secondary").trim() || "#89b4fa";
-      const onSurfaceVariant = style.getPropertyValue("--ui-on-surface-variant").trim() || "#a6adc8";
-
-      // Multi-harmonic audio frequency simulation
       const bassBeat = Math.pow(Math.max(0, Math.sin(time * 2.2)), 3) * 0.45;
       const snareBeat = Math.pow(Math.max(0, Math.sin(time * 4.4 + 1.2)), 4) * 0.35;
       const ambientPulse = Math.sin(time * 1.1) * 0.15 + 0.15;
@@ -57,9 +78,8 @@ export function AudioVisualizer({ active = true }: Props) {
 
       for (let i = 0; i < BARS_COUNT; i++) {
         const norm = i / (BARS_COUNT - 1);
-        const freqWeight = Math.sin(norm * Math.PI); // arch distribution for music
+        const freqWeight = Math.sin(norm * Math.PI);
 
-        // Complex harmonics for realistic CAVA-like audio waves
         const wave1 = Math.sin(time * 3.2 + i * 0.38) * 0.3;
         const wave2 = Math.cos(time * 5.7 - i * 0.22) * 0.25;
         const wave3 = Math.sin(time * 8.1 + i * 0.55) * 0.18;
@@ -69,18 +89,14 @@ export function AudioVisualizer({ active = true }: Props) {
         if (norm < 0.3) target += bassBeat * (1 - norm * 2.5);
         if (norm > 0.4 && norm < 0.7) target += snareBeat * 0.8;
         target += ambientPulse * 0.3;
-
         target = Math.max(0.04, Math.min(0.96, target));
 
-        // Smooth easing towards target
         heights[i] += (target - heights[i]) * 0.28;
-
-        // Peak drop physics
         if (heights[i] > peaks[i]) {
           peaks[i] = heights[i];
           peakSpeeds[i] = 0;
         } else {
-          peakSpeeds[i] += 0.0015; // gravity
+          peakSpeeds[i] += 0.0015;
           peaks[i] = Math.max(0, peaks[i] - peakSpeeds[i]);
         }
 
@@ -88,18 +104,20 @@ export function AudioVisualizer({ active = true }: Props) {
         else sumR += heights[i];
       }
 
-      setStereoL(Math.round((sumL / (BARS_COUNT / 2)) * 100));
-      setStereoR(Math.round((sumR / (BARS_COUNT / 2)) * 100));
+      // Direct DOM ref updates avoid 60Hz React component re-renders.
+      const pctL = Math.round((sumL / (BARS_COUNT / 2)) * 100);
+      const pctR = Math.round((sumR / (BARS_COUNT / 2)) * 100);
+      if (leftFillRef.current) leftFillRef.current.style.width = `${pctL}%`;
+      if (rightFillRef.current) rightFillRef.current.style.width = `${pctR}%`;
+      if (leftValRef.current) leftValRef.current.textContent = `${pctL}%`;
+      if (rightValRef.current) rightValRef.current.textContent = `${pctR}%`;
 
       const barWidth = Math.max(3, (width - (BARS_COUNT - 1) * 3) / BARS_COUNT);
       const gap = 3;
 
-      // 1. Draw Equalizer Spectrum Bars (Mode: 'cava' or 'dual')
       if (mode === "cava" || mode === "dual") {
         const barMaxH = mode === "dual" ? height * 0.62 : height * 0.85;
         const baseY = height - 4;
-
-        // Create gradient
         const grad = ctx.createLinearGradient(0, baseY, 0, baseY - barMaxH);
         grad.addColorStop(0, primary);
         grad.addColorStop(0.65, secondary);
@@ -110,24 +128,20 @@ export function AudioVisualizer({ active = true }: Props) {
           const h = heights[i] * barMaxH;
           const peakY = baseY - peaks[i] * barMaxH;
 
-          // Bar body
           ctx.fillStyle = grad;
           ctx.beginPath();
           ctx.roundRect(x, baseY - h, barWidth, h, [2, 2, 0, 0]);
           ctx.fill();
 
-          // Peak indicator cap
           ctx.fillStyle = tertiary;
           ctx.fillRect(x, Math.max(0, peakY - 2), barWidth, 2);
         }
       }
 
-      // 2. Draw Oscilloscope Sine Wave (Mode: 'wave' or 'dual')
       if (mode === "wave" || mode === "dual") {
         const waveCenterY = mode === "dual" ? height * 0.26 : height * 0.5;
         const waveAmp = mode === "dual" ? height * 0.18 : height * 0.38;
 
-        // Primary flowing audio sine curve
         ctx.beginPath();
         ctx.strokeStyle = tertiary;
         ctx.lineWidth = 1.8;
@@ -142,7 +156,6 @@ export function AudioVisualizer({ active = true }: Props) {
         }
         ctx.stroke();
 
-        // Secondary subtle harmonic echo line
         ctx.beginPath();
         ctx.strokeStyle = `color-mix(in srgb, ${primary} 45%, transparent)`;
         ctx.lineWidth = 1.2;
@@ -158,7 +171,6 @@ export function AudioVisualizer({ active = true }: Props) {
         ctx.stroke();
       }
 
-      // Center baseline guide
       ctx.strokeStyle = `color-mix(in srgb, ${onSurfaceVariant} 18%, transparent)`;
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 4]);
@@ -171,8 +183,26 @@ export function AudioVisualizer({ active = true }: Props) {
       animId = requestAnimationFrame(render);
     };
 
-    animId = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(animId);
+    const syncLoop = () => {
+      if (document.hidden || !document.hasFocus()) {
+        stopLoop();
+      } else if (animId === null) {
+        palette = readPalette();
+        animId = requestAnimationFrame(render);
+      }
+    };
+
+    syncLoop();
+    window.addEventListener("focus", syncLoop);
+    window.addEventListener("blur", stopLoop);
+    document.addEventListener("visibilitychange", syncLoop);
+
+    return () => {
+      stopLoop();
+      window.removeEventListener("focus", syncLoop);
+      window.removeEventListener("blur", stopLoop);
+      document.removeEventListener("visibilitychange", syncLoop);
+    };
   }, [active, mode]);
 
   return (
@@ -216,9 +246,9 @@ export function AudioVisualizer({ active = true }: Props) {
         <div className="audio-channel">
           <span className="channel-lbl">CH-L</span>
           <div className="channel-bar">
-            <div className="channel-fill" style={{ width: `${stereoL}%` }} />
+            <div ref={leftFillRef} className="channel-fill" style={{ width: "65%" }} />
           </div>
-          <span className="channel-val">{stereoL}%</span>
+          <span ref={leftValRef} className="channel-val">65%</span>
         </div>
 
         <div className="audio-meta">
@@ -229,9 +259,9 @@ export function AudioVisualizer({ active = true }: Props) {
         <div className="audio-channel">
           <span className="channel-lbl">CH-R</span>
           <div className="channel-bar">
-            <div className="channel-fill" style={{ width: `${stereoR}%` }} />
+            <div ref={rightFillRef} className="channel-fill" style={{ width: "72%" }} />
           </div>
-          <span className="channel-val">{stereoR}%</span>
+          <span ref={rightValRef} className="channel-val">72%</span>
         </div>
       </div>
     </div>

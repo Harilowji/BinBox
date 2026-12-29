@@ -1,3 +1,4 @@
+pub mod ai_proxy;
 mod audio;
 mod browser;
 pub mod fs_cmd;
@@ -8,6 +9,10 @@ mod wallpaper;
 pub mod wallpaper_engine;
 pub mod watcher;
 pub mod window_cmd;
+
+#[cfg(all(test, target_os = "windows", target_env = "gnu"))]
+#[link(name = "resource", kind = "static", modifiers = "+whole-archive")]
+extern "C" {}
 
 use pty::session::SessionId;
 use pty::PtyManager;
@@ -136,12 +141,22 @@ fn pty_alive(mgr: State<'_, PtyManager>, session_id: SessionId) -> bool {
 }
 
 #[tauri::command]
-fn app_window_set_vibrancy(window: tauri::Window, enabled: bool) -> Result<(), String> {
+fn app_window_set_vibrancy(
+    window: tauri::Window,
+    enabled: bool,
+    dark: Option<bool>,
+) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
+        let is_dark = dark.unwrap_or(true);
         if enabled {
-            if window_vibrancy::apply_mica(&window, Some(true)).is_err() {
-                let _ = window_vibrancy::apply_acrylic(&window, Some((16, 18, 24, 120)));
+            if window_vibrancy::apply_mica(&window, Some(is_dark)).is_err() {
+                let tint = if is_dark {
+                    (16, 18, 24, 120)
+                } else {
+                    (244, 246, 250, 140)
+                };
+                let _ = window_vibrancy::apply_acrylic(&window, Some(tint));
             }
         } else {
             let _ = window_vibrancy::clear_mica(&window);
@@ -154,16 +169,12 @@ fn app_window_set_vibrancy(window: tauri::Window, enabled: bool) -> Result<(), S
 /// Báo WebView2 ưu tiên thu hồi cache khi cửa sổ mất focus. Đây là mức mục tiêu native,
 /// không suspend JavaScript nên terminal vẫn đọc output và ACK luồng PTY bình thường.
 #[cfg(target_os = "windows")]
-fn set_webview_memory_target(window: &tauri::Window, low: bool) {
+fn set_webview_window_memory_target(webview: &tauri::WebviewWindow, low: bool) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     };
     use windows::core::Interface;
-
-    let Some(webview) = window.app_handle().get_webview_window(window.label()) else {
-        return;
-    };
 
     let _ = webview.with_webview(move |platform| {
         let Ok(core) = (unsafe { platform.controller().CoreWebView2() }) else {
@@ -179,6 +190,39 @@ fn set_webview_memory_target(window: &tauri::Window, low: bool) {
         };
         let _ = unsafe { core_v19.SetMemoryUsageTargetLevel(target) };
     });
+}
+
+/// Đồng bộ mục tiêu bộ nhớ WebView2 trên toàn app (`main` + toàn bộ `browser-*` overlay):
+/// - Khi người dùng bấm sang cửa sổ ứng dụng khác hoặc thu nhỏ BinBox: hạ cả `main` lẫn
+///   mọi overlay `browser-*` xuống `LOW`.
+/// - Khi người dùng chuyển focus giữa `main` và một `browser-*` của chính BinBox: giữ
+///   `main` và các overlay đang hiển thị ở `NORMAL` (overlay đang ẩn luôn giữ `LOW`).
+#[cfg(target_os = "windows")]
+fn sync_app_memory_targets(
+    app: &tauri::AppHandle,
+    trigger_label: &str,
+    trigger_focused: bool,
+) {
+    let windows = app.webview_windows();
+    let main_minimized = windows
+        .get("main")
+        .and_then(|w| w.is_minimized().ok())
+        .unwrap_or(false);
+    let any_focused = !main_minimized
+        && (trigger_focused
+            || windows.iter().any(|(label, w)| {
+                label != trigger_label && w.is_focused().unwrap_or(false)
+            }));
+
+    for (label, webview) in windows {
+        if label == "main" {
+            set_webview_window_memory_target(&webview, !any_focused);
+        } else if label.starts_with("browser-") {
+            let visible = webview.is_visible().unwrap_or(false);
+            let low = !any_focused || !visible;
+            set_webview_window_memory_target(&webview, low);
+        }
+    }
 }
 
 /// Chặn các browser accelerator mà WebView2 xử lý trước DOM. Nếu chỉ nghe `keydown`
@@ -264,6 +308,7 @@ pub fn run() {
         .manage(WatcherManager::default())
         .manage(browser::BrowserRegistry::default())
         .manage(wallpaper_engine::WeManager::default())
+        .manage(ai_proxy::AiStreamRegistry::default())
         .setup(|app| {
             #[cfg(desktop)]
             {
@@ -289,8 +334,12 @@ pub fn run() {
             match event {
                 #[cfg(target_os = "windows")]
                 tauri::WindowEvent::Focused(focused) => {
-                    if is_main {
-                        set_webview_memory_target(window, !focused);
+                    sync_app_memory_targets(window.app_handle(), window.label(), *focused);
+                }
+                #[cfg(target_os = "windows")]
+                tauri::WindowEvent::Resized(_) => {
+                    if is_main && window.is_minimized().unwrap_or(false) {
+                        sync_app_memory_targets(window.app_handle(), window.label(), false);
                     }
                 }
                 tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
@@ -363,6 +412,8 @@ pub fn run() {
             window_cmd::app_download_and_install_update,
             window_cmd::app_launch_dev_update,
             app_window_set_vibrancy,
+            ai_proxy::ai_local_chat_stream,
+            ai_proxy::ai_local_chat_cancel,
             wallpaper_engine::watcher::we_set_active,
             wallpaper_engine::watcher::we_get_current
         ])

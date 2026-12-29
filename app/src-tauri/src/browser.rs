@@ -401,18 +401,24 @@ mod imp {
 
                 if let Some((key, code)) = shell_shortcut(vk, ctrl, alt, shift) {
                     unsafe { args.SetHandled(true)? };
-                    let _ = key_app.emit_to(
-                        "main",
-                        "browser-key",
-                        ShortcutEvent {
-                            label: key_label.clone(),
-                            key,
-                            code,
-                            ctrl,
-                            alt,
-                            shift,
-                        },
-                    );
+                    // F11 trên Windows được `App.tsx` bỏ qua ở DOM để tránh toggle kép;
+                    // phát `app-shortcut` đồng bộ với main window để F11 hoạt động trong WebPanel.
+                    if code == "F11" && !ctrl && !alt && !shift {
+                        let _ = key_app.emit_to("main", "app-shortcut", "toggle-fullscreen");
+                    } else {
+                        let _ = key_app.emit_to(
+                            "main",
+                            "browser-key",
+                            ShortcutEvent {
+                                label: key_label.clone(),
+                                key,
+                                code,
+                                ctrl,
+                                alt,
+                                shift,
+                            },
+                        );
+                    }
                 }
                 Ok(())
             }));

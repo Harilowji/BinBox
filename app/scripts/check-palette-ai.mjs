@@ -62,7 +62,9 @@ try {
     outfile: mdOut,
     logLevel: "warning",
   });
-  const { parseAiMessage, parseAiInline } = await import(pathToFileURL(mdOut).href);
+  const { parseAiMessage, parseAiInline, stripThinkBlocks, normalizeAiEndpoint } = await import(
+    pathToFileURL(mdOut).href
+  );
 
   const inline = parseAiInline("Chạy **BinBox** với `npm run dev` và *nhanh*");
   assert.ok(inline.some((t) => t.type === "strong" && t.value === "BinBox"), "Parses **bold**");
@@ -82,6 +84,32 @@ try {
   assert.equal(parsed[1].type, "code");
   assert.equal(parsed[1].lang, "bash");
   assert.equal(parsed[1].code, "git status -sb");
+
+  // Regression tests: fence attributes, unclosed streaming fence, <think> stripping, endpoint normalization
+  const withAttrs = parseAiMessage("```bash copy title=\"run.sh\"\necho ok\n```");
+  assert.equal(withAttrs.length, 1);
+  assert.equal(withAttrs[0].type, "code");
+  assert.equal(withAttrs[0].lang, "bash");
+  assert.equal(withAttrs[0].code, "echo ok");
+
+  const unclosed = parseAiMessage("Run:\n```powershell\nGet-Date");
+  assert.equal(unclosed.length, 2);
+  assert.equal(unclosed[1].type, "code");
+  assert.equal(unclosed[1].lang, "powershell");
+  assert.equal(unclosed[1].code, "Get-Date");
+
+  assert.equal(stripThinkBlocks("<think>internal reasoning</think>\nFinal answer"), "Final answer");
+  assert.equal(stripThinkBlocks("Start<think>streaming..."), "Start");
+  assert.equal(stripThinkBlocks("Hello<thi"), "Hello");
+
+  const epBase = normalizeAiEndpoint("http://localhost:1234");
+  assert.equal(epBase.ok, true);
+  assert.equal(epBase.url, "http://localhost:1234/v1/chat/completions");
+  assert.equal(epBase.isLocal, true);
+  const epFull = normalizeAiEndpoint("http://127.0.0.1:1234/v1/chat/completions/");
+  assert.equal(epFull.ok, true);
+  assert.equal(epFull.url, "http://127.0.0.1:1234/v1/chat/completions");
+  assert.equal(normalizeAiEndpoint("ftp://localhost:1234").ok, false);
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }
@@ -102,6 +130,8 @@ assert.match(
 assert.match(settings, /devUpdateConfirm/, "SettingsModal must require 2-step confirmation before app_launch_dev_update");
 assert.match(ai, /handleCancelRequest/, "AiPanel must allow users to cancel in-flight requests");
 assert.match(ai, /Hide API key/, "AiPanel must provide an accessible Show/Hide API key toggle");
+assert.match(ai, /ai_local_chat_stream/, "AiPanel must stream localhost requests through the Rust loopback proxy");
+assert.match(ai, /reasoning_effort/, "AiPanel must support reasoning_effort for local Qwen3 models");
 assert.match(updater, /!\("__TAURI_INTERNALS__" in window\)/, "Auto update poll must skip background GitHub requests outside Tauri");
 
 console.log("PASS: Command Palette ranking, AI Markdown parser, error boundary, PTY preview guard, and dev-update confirmation are verified.");

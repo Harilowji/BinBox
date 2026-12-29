@@ -6,7 +6,7 @@
    Chỉ thị U2 — Hyprland / i3wm Industrial Minimalist: 0px panel, 2px controls, chamfer cuts. */
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
-html, body, #root { height: 100%; }
+html, body, #root { height: 100%; overflow: clip; }
 
 /* Utility vát góc 45 độ (Chamfer Cut) đồng bộ theo khối Origami BB */
 .chamfer-tr {
@@ -20,10 +20,10 @@ body {
   font: 13px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   background: transparent;
   color: var(--ui-on-background);
-  overflow: hidden;
+  overflow: clip;
 }
 
-:where(button, [role="tab"], input, [role="separator"]):focus-visible {
+:where(button, [role="tab"], [role="menuitem"], input, select, textarea, [role="separator"]):focus-visible {
   outline: 2px solid var(--ui-primary);
   outline-offset: 2px;
 }
@@ -112,7 +112,7 @@ body {
   display: flex;
   flex-direction: column;
   position: relative;
-  overflow: hidden;
+  overflow: clip;
   background: var(--ui-background);
 }
 
@@ -136,7 +136,7 @@ body {
 .app.has-unified-bg .term {
   background: color-mix(
     in srgb,
-    var(--ui-surface-container-lowest, #0a0a0a) 65%,
+    var(--ui-surface-container-lowest) 68%,
     transparent
   ) !important;
 }
@@ -144,7 +144,7 @@ body {
 .app.has-unified-bg:not(.surface-flat) .term {
   background: color-mix(
     in srgb,
-    var(--ui-surface-container-lowest, #0a0a0a) calc(var(--term-opacity, 0.65) * 100%),
+    var(--ui-surface-container-lowest) calc(var(--term-opacity, 0.68) * 100%),
     transparent
   ) !important;
 }
@@ -152,7 +152,7 @@ body {
 .app.has-unified-bg .panel.terminal-panel .panel-head {
   background: color-mix(
     in srgb,
-    var(--ui-surface-container-low, #12161f) 72%,
+    var(--ui-surface-container-low) 78%,
     transparent
   ) !important;
 }
@@ -160,7 +160,7 @@ body {
 .app.has-unified-bg .panel-host.on .panel.terminal-panel .panel-head {
   background: color-mix(
     in srgb,
-    var(--ui-surface-container-high, #1e232e) 80%,
+    var(--ui-surface-container-high) 86%,
     transparent
   ) !important;
 }
@@ -168,21 +168,27 @@ body {
 .app.has-unified-bg .panel:not(.terminal-panel) {
   background: color-mix(
     in srgb,
-    var(--ui-surface-container-lowest, #0e1117) 88%,
+    var(--ui-surface-container-lowest) 90%,
     transparent
   );
 }
 
-.app.has-unified-bg .tb-bar,
-.app.has-unified-bg .dock {
+.app.has-unified-bg:not(.surface-flat) .tb-bar,
+.app.has-unified-bg:not(.surface-flat) .dock {
   background: color-mix(
     in srgb,
-    var(--ui-surface-container, #141822) 75%,
+    var(--ui-surface-container) 82%,
     transparent
-  ) !important;
-  backdrop-filter: blur(12px) !important;
-  border-color: color-mix(in srgb, var(--ui-on-surface) 14%, var(--ui-outline-variant));
-  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ui-on-surface) 14%, transparent);
+  );
+  border-color: color-mix(in srgb, var(--ui-on-surface) 16%, var(--ui-outline-variant));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--ui-on-surface) 12%, transparent);
+}
+
+/* Chỉ bật live backdrop-filter khi chế độ Glass + Blur đều bật (không dùng !important để
+   `.effects-off` và `.surface-flat` tắt hẳn lớp lọc GPU). */
+.app.has-unified-bg:not(.surface-flat):not(.effects-off) .tb-bar,
+.app.has-unified-bg:not(.surface-flat):not(.effects-off) .dock {
+  backdrop-filter: blur(12px);
 }
 
 /* Giữ chữ rõ nét trên nền live wallpaper chuyển động mà không tăng độ đục lớp kính */
@@ -367,45 +373,41 @@ body {
 
 .tb-bar {
   height: var(--nav-bar-h);
-  /* Ba cột `1fr auto 1fr` — chỉ grid mới cho cụm giữa nằm giữa *thanh*. Flex + spacer chỉ
-     cho nó nằm giữa khoảng trống còn lại, lệch đúng bằng hiệu bề ngang hai cụm hai bên. */
+  /* Ba cột cân xứng nhưng bảo toàn brand bên trái và đồng hồ/nút cửa sổ bên phải không
+     bao giờ bị ép tràn ra ngoài khi mở 6-9 tab workspace. */
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
   align-items: center;
   gap: 8px;
   -webkit-app-region: drag;
-  /* Padding phải đối xứng, nếu không hai cột `1fr` không bằng nhau và cụm giữa lệch đúng
-     một nửa hiệu số. Khoảng thở bên trái của brand nằm ở `.titlebar-left`, không nằm đây. */
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: var(--r-xl);
-  /* Same dark, layered material as the settings surface. It remains clearly separate
-     from a bright wallpaper without becoming a second blue strip across the window. */
   background:
     linear-gradient(
-      color-mix(in srgb, var(--ui-surface-container-high) 90%, transparent),
-      color-mix(in srgb, var(--ui-surface-container-high) 90%, transparent)
+      color-mix(in srgb, var(--ui-surface-container-high) 92%, transparent),
+      color-mix(in srgb, var(--ui-surface-container-high) 92%, transparent)
     ),
     var(--glass-noise) 0 0 / 120px 120px,
     var(--wall-blur) center center / cover fixed,
     var(--ui-surface-container-high);
-  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 58%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 68%, transparent);
   box-shadow: var(--shadow-1);
 }
 
-/* Chế độ hiệu năng.
-   Trước đây khối này tắt `backdrop-filter`, thứ đắt nhất lúc bấy giờ. Giờ không còn lớp lọc
-   nào để tắt: kính đã là ảnh tĩnh. Thứ còn tốn là chính tấm ảnh — mỗi bề mặt kính là một
-   lớp nữa để compositor ghép, và trên máy yếu thì nhiều lớp lớn vẫn có giá. Bỏ ảnh đi, các
-   bề mặt rơi về màu đặc: vẫn đọc được, và không còn gì để ghép. */
 .app.effects-off .tb-bar,
 .app.effects-off .dock,
 .app.effects-off .empty-card,
+.app.effects-off .hero-glass-card,
 .app.effects-off .panel.terminal-panel {
   --wall-blur: none;
   --term-glass: none;
   --glass-noise: none;
+  backdrop-filter: none;
 }
-.app.effects-off .empty-card { backdrop-filter: none; }
+.app.effects-off .panel.terminal-panel::before,
+.app.surface-flat .panel.terminal-panel::before {
+  display: none;
+}
 
 .titlebar-left,
 .titlebar-right {
@@ -485,7 +487,6 @@ body {
   transform-origin: left center;
   pointer-events: none;
   contain: layout paint;
-  will-change: transform;
   /* Hai thời lượng lệch nhau là chủ ý, không phải bỏ sót.
      Pill neo bên trái, nên `transform` là mép trái còn `width` là mép phải. Cho mép trái
      tới đích trước rồi mép phải đuổi theo thì trong lúc đi pill *giãn ra rồi thu lại* —
@@ -1168,7 +1169,7 @@ body.dragging-panel .panel-head { cursor: grabbing; }
   white-space: nowrap;
 }
 .panel-head .sub {
-  opacity: 0.62;
+  opacity: 0.82;
   font-family: var(--font-mono);
   font-size: 10.5px;
   overflow: hidden;
@@ -1176,7 +1177,7 @@ body.dragging-panel .panel-head { cursor: grabbing; }
   white-space: nowrap;
   flex: 0 1 auto;
   min-width: 0;
-  max-width: 220px;
+  max-width: 240px;
 }
 .panel-head .sp { flex: 1 1 auto; min-width: 6px; }
 
@@ -1226,8 +1227,8 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
   padding: 6px 2px 6px 10px;
   background: var(--term-bg);
 }
-/* Safe Bottom Inset: ensures terminal prompt is never occluded when dock is pinned */
-.app:not(.dock-auto) .term {
+/* Safe Bottom Inset: chỉ áp dụng khi người dùng bật Dock Anti-Occlusion và dock đang ghim */
+.app.dock-anti-occlusion:not(.dock-auto) .term {
   padding-bottom: calc(var(--dock-h) + var(--gap));
 }
 /* xterm cũng đặt nền lên `.xterm-viewport`; để nguyên là chồng thêm một lớp nữa. */
@@ -1318,20 +1319,20 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
   display: flex;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--ui-scrim, #000) 58%, transparent);
+  background: color-mix(in srgb, var(--ui-scrim) 68%, transparent);
   padding: 24px;
   animation: overlay-in 180ms var(--e-standard) both;
 }
 
 .settings-modal {
-  width: min(940px, 100%);
-  height: min(650px, 100%);
+  width: min(960px, 100%);
+  height: min(670px, 100%);
   display: flex;
   border-radius: var(--r-xs);
   clip-path: polygon(6px 0, calc(100% - 6px) 0, 100% 6px, 100% calc(100% - 6px), calc(100% - 6px) 100%, 6px 100%, 0 calc(100% - 6px), 0 6px);
   overflow: hidden;
-  background: color-mix(in srgb, var(--ui-surface-container-low) 94%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 45%, transparent);
+  background: var(--ui-surface-container-low);
+  border: 1px solid color-mix(in srgb, var(--ui-outline) 65%, transparent);
   box-shadow: none;
   animation: settings-modal-in 420ms var(--e-spring-soft) both;
 }
@@ -1698,9 +1699,9 @@ body.dragging-panel .iconbtn.move-handle { cursor: grabbing; }
 }
 .preset-card .set-card-hint {
   font-size: 11px;
-  line-height: 1.3;
+  line-height: 1.35;
   color: var(--ui-on-surface-variant);
-  opacity: 0.85;
+  opacity: 0.94;
 }
 
 .set-segmented {
@@ -2052,16 +2053,15 @@ body.dragging-panel * {
 }
 
 .hero-glass-card {
-  width: min(100%, 780px);
-  padding: 32px 36px;
-  background: color-mix(in srgb, var(--ui-surface-container-lowest, #0a0a0f) 30%, transparent);
-  backdrop-filter: blur(20px) saturate(1.15);
-  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 45%, transparent);
-  box-shadow: 0 16px 40px -12px rgba(0, 0, 0, 0.5);
+  width: min(100%, 820px);
+  padding: 32px 38px;
+  background: color-mix(in srgb, var(--ui-surface-container-low) 78%, transparent);
+  backdrop-filter: blur(18px) saturate(1.1);
+  border: 1px solid color-mix(in srgb, var(--ui-outline) 55%, transparent);
   animation: hero-card-in var(--motion-slow) var(--e-decelerate) both;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 22px;
 }
 
 @keyframes hero-card-in {
@@ -2113,9 +2113,9 @@ body.dragging-panel * {
   justify-content: center;
   gap: 6px;
   font-family: var(--font-mono, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
   line-height: 1;
   color: var(--ui-on-surface);
-  text-shadow: 0 0 24px color-mix(in srgb, var(--ui-primary) 30%, transparent);
 }
 
 .hero-time {
@@ -2155,20 +2155,22 @@ body.dragging-panel * {
   flex-direction: column;
   gap: 8px;
   padding: 16px 18px;
-  background: color-mix(in srgb, var(--ui-surface-container-high) 45%, transparent);
-  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 38%, transparent);
+  background: color-mix(in srgb, var(--ui-surface-container-high) 72%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 58%, transparent);
   cursor: pointer;
   text-align: left;
-  transition: all var(--motion-fast) var(--e-standard);
+  transition:
+    background-color var(--motion-fast) var(--e-standard),
+    border-color var(--motion-fast) var(--e-standard),
+    transform var(--motion-fast) var(--e-standard);
   position: relative;
   overflow: hidden;
 }
 
 .hero-action-card:hover {
-  background: color-mix(in srgb, var(--ui-surface-container-highest) 75%, transparent);
+  background: var(--ui-surface-container-highest);
   border-color: var(--ui-primary);
   transform: translate3d(0, -2px, 0);
-  box-shadow: 0 8px 20px -6px rgba(0, 0, 0, 0.4);
 }
 
 .hero-action-card:active {
@@ -2288,11 +2290,41 @@ body.dragging-panel * {
   font-family: var(--font-mono, Consolas, monospace);
   font-size: 10.5px;
   color: var(--ui-on-surface-variant);
-  opacity: 0.75;
+  opacity: 0.86;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   max-width: 220px;
+}
+
+.hero-shortcuts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px 16px;
+  padding-top: 12px;
+  border-top: 1px solid color-mix(in srgb, var(--ui-outline-variant) 34%, transparent);
+  font-size: 11.5px;
+  color: var(--ui-on-surface-variant);
+}
+
+.hero-shortcut-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.hero-shortcut-item kbd {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: var(--r-xs);
+  background: var(--ui-surface-container-high);
+  border: 1px solid color-mix(in srgb, var(--ui-outline-variant) 70%, transparent);
+  color: var(--ui-on-surface);
 }
 
 .empty-card {
@@ -2401,7 +2433,6 @@ body.dragging-panel * {
 .dock-wrap.auto .dock {
   transform: translateY(calc(100% + var(--gap) * 2));
   opacity: 0;
-  will-change: transform, opacity;
   transition:
     transform var(--motion-slow) var(--e-spring-soft),
     opacity var(--motion-medium) var(--e-standard);
@@ -2411,18 +2442,15 @@ body.dragging-panel * {
   opacity: 1;
 }
 
-/* Typing Ghost Mode: Fades dock to 0.12 opacity during active typing with pointer-events: none */
-body.terminal-typing .dock-wrap:not(:hover) .dock,
-.app.terminal-typing .dock-wrap:not(:hover) .dock {
-  opacity: 0.12 !important;
-  pointer-events: none !important;
-  transition: opacity 0.25s ease;
+/* Typing Ghost Mode: chỉ làm mờ khi dock đang ghim (không autohide) và không giữ
+   pointer-events: none trên toàn dock — rê chuột vào bất kỳ icon nào lập tức sáng lại và bấm được. */
+body.terminal-typing .app.dock-anti-occlusion .dock-wrap:not(.auto):not(:hover) .dock {
+  opacity: 0.14;
+  transition: opacity 220ms var(--e-standard);
 }
 
-.dock-wrap:hover .dock,
-.dock-hot:hover ~ .dock {
-  opacity: 1 !important;
-  pointer-events: auto !important;
+.dock-wrap:not(.auto):hover .dock {
+  opacity: 1;
 }
 /* Cùng một đánh đổi như dải của thanh trên, ở đầu kia màn hình: dải này che mất bấy nhiêu
    pixel đáy panel. 32px ăn tới 22px cuối của terminal — đủ để hụt một lần bôi đen dòng
@@ -2708,10 +2736,14 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .md .dim { opacity: .6; }
 
 /* Diff formatting */
+.pv-diff {
+  overflow-x: auto;
+}
 .diff-table {
   font-family: var(--font-mono); font-size: 12px; line-height: 1.45;
-  border-radius: var(--r-xs); overflow: hidden; border: 1px solid var(--ui-outline-variant);
+  border-radius: var(--r-xs); overflow-x: auto; border: 1px solid var(--ui-outline-variant);
   background: var(--ui-surface-container-lowest);
+  min-width: max-content;
 }
 .diff-row {
   display: flex; align-items: baseline; min-height: 20px; padding: 1px 0;
@@ -2752,7 +2784,7 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .palette-backdrop {
   position: fixed;
   inset: 0;
-  background: color-mix(in srgb, var(--ui-scrim, #000) 58%, transparent);
+  background: color-mix(in srgb, var(--ui-scrim) 68%, transparent);
   z-index: 1000;
   display: flex;
   justify-content: center;
@@ -2762,10 +2794,10 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 }
 
 .palette-modal {
-  width: 580px;
+  width: 600px;
   max-width: 90vw;
   background: var(--ui-surface-container-high);
-  border: 1px solid var(--ui-outline-variant);
+  border: 1px solid color-mix(in srgb, var(--ui-outline) 68%, transparent);
   border-radius: var(--r-xs);
   clip-path: polygon(6px 0, calc(100% - 6px) 0, 100% 6px, 100% calc(100% - 6px), calc(100% - 6px) 100%, 6px 100%, 0 calc(100% - 6px), 0 6px);
   overflow: hidden;
@@ -3090,8 +3122,20 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   flex: none;
   font-family: var(--font-mono);
   font-size: 10.5px;
-  opacity: 0.5;
+  color: var(--ui-on-surface-variant);
+  opacity: 0.78;
   font-variant-numeric: tabular-nums;
+}
+
+.ex-more,
+.diff-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 10px 8px;
+  font-size: 11.5px;
+  color: var(--ui-on-surface-variant);
 }
 
 @container explorer (max-width: 320px) {
@@ -3237,7 +3281,7 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 }
 .web-open-default:hover { filter: brightness(1.06); }
 .web-open-default:active { transform: scale(0.97); }
-.web-note { max-width: 42ch; font-size: 11px; opacity: 0.65; line-height: 1.5; }
+.web-note { max-width: 42ch; font-size: 11.5px; opacity: 0.84; line-height: 1.5; }
 
 /* ===========================================================================
    Hệ thống — sysfetch kiểu neofetch
@@ -3246,11 +3290,13 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .sysfetch-container {
   flex: 1;
   min-height: 0;
+  container-type: inline-size;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   place-items: start center;
   align-items: flex-start;
   gap: clamp(16px, 2.5vw, 36px);
-  padding: clamp(16px, 2.5vw, 32px);
+  padding: clamp(14px, 2.2vw, 28px);
   overflow-y: auto;
   overflow-x: hidden;
   background: var(--term-bg);
@@ -3262,8 +3308,29 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   width: fit-content;
   max-width: 100%;
   display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: flex-start;
   gap: clamp(12px, 2vw, 24px);
+}
+
+@container (max-width: 580px) {
+  .sysfetch-stack {
+    width: 100%;
+  }
+  .sysfetch-main {
+    width: 100%;
+    flex-direction: column;
+    align-items: center;
+  }
+  .sysfetch-main .sysfetch-logo {
+    font-size: clamp(6.5px, 1.75cqi, 9.5px);
+  }
+  .sysfetch-details {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 100%;
+  }
 }
 
 .sysfetch-main pre { font: inherit; }
@@ -3333,10 +3400,9 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .sysfetch-wave-fill { fill: url(#sysfetch-wave-fill); }
 .sysfetch-wave-line {
   fill: none;
-  stroke: color-mix(in oklab, var(--ui-primary) 76%, var(--ui-tertiary));
+  stroke: color-mix(in oklab, var(--ui-primary) 82%, var(--ui-tertiary));
   stroke-width: 2.2;
   vector-effect: non-scaling-stroke;
-  filter: drop-shadow(0 0 5px color-mix(in srgb, var(--ui-primary) 48%, transparent));
 }
 .sysfetch-wave-echo {
   fill: none;
@@ -3357,6 +3423,7 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .sysfetch-out {
   min-width: 0;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .sysfetch-out b { color: var(--ui-primary); font-weight: 700; }
 .sysfetch-out .head { color: var(--ui-on-surface-variant); }
@@ -3516,12 +3583,19 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 
 .ctx-label { flex: 1; min-width: 0; }
 
+.app.window-blurred .sysfetch-out .caret,
+.app.window-blurred .sysfetch-now-playing-track,
+.system-panel[data-polling="false"] .sysfetch-out .caret,
+.system-panel[data-polling="false"] .sysfetch-now-playing-track {
+  animation-play-state: paused;
+}
+
 .ctx-shortcut {
   margin-left: auto;
   padding-left: 20px;
   font-size: 11.5px;
   color: var(--ui-on-surface-variant);
-  opacity: 0.65;
+  opacity: 0.82;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.2px;
   user-select: none;
@@ -3581,8 +3655,14 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .app.surface-flat .palette-backdrop,
 .app.surface-flat .settings-backdrop,
 .app.surface-flat .empty-card,
+.app.surface-flat .hero-glass-card,
 .app.surface-flat .panel.terminal-panel {
   backdrop-filter: none;
+}
+
+.app.surface-flat .hero-glass-card {
+  background: var(--ui-surface-container-low);
+  border-color: var(--ui-outline-variant);
 }
 
 /* Bề mặt đặc hẳn. Viền lên đủ 100% `outline-variant`: khi đã bỏ bóng và bỏ blur thì đường
@@ -3645,13 +3725,15 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 
 .binbox-editor-gutter {
   padding: 12px 8px 12px 12px;
-  background: color-mix(in srgb, var(--ui-surface-container) 60%, transparent);
+  background: color-mix(in srgb, var(--ui-surface-container) 75%, transparent);
   border-right: 1px solid var(--ui-outline-variant);
   user-select: none;
   text-align: right;
-  min-width: 44px;
-  color: var(--ui-outline);
+  min-width: 46px;
+  color: var(--ui-on-surface-variant);
+  opacity: 0.72;
   overflow-y: hidden;
+  font-variant-numeric: tabular-nums;
 }
 
 .binbox-editor-line-no {
@@ -3814,15 +3896,17 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 }
 
 .ai-action-btn {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
+  gap: 5px;
+  min-height: 26px;
+  padding: 3px 9px;
   border-radius: var(--r-xs);
   border: 1px solid var(--ui-outline-variant);
   background: var(--ui-surface-container-low);
   color: var(--ui-on-surface);
-  font-size: 11px;
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
   transition:
     background-color var(--motion-fast) var(--e-standard),
@@ -3898,6 +3982,8 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
 .ai-textarea {
   flex: 1;
   min-width: 0;
+  min-height: 36px;
+  max-height: 112px;
   border: 1px solid var(--ui-outline-variant);
   border-radius: var(--r-md);
   padding: 8px 12px;
@@ -3907,6 +3993,8 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   line-height: 1.4;
   resize: none;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--ui-on-surface) 24%, transparent) transparent;
   outline: none;
   font-family: inherit;
 }
@@ -3984,7 +4072,8 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   color: var(--ui-on-surface-variant);
 }
 
-.ai-config-field input {
+.ai-config-field input,
+.ai-config-select {
   padding: 6px 10px;
   border-radius: var(--r-sm);
   border: 1px solid var(--ui-outline-variant);
@@ -3992,6 +4081,18 @@ body.terminal-typing .dock-wrap:not(:hover) .dock,
   color: var(--ui-on-surface);
   font-size: 12px;
   outline: none;
+  font-family: inherit;
+}
+
+.ai-config-field input:focus,
+.ai-config-select:focus {
+  border-color: var(--ui-primary);
+}
+
+.ai-config-row-2 {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 
 .ai-config-hint {

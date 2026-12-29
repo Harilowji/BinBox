@@ -108,33 +108,15 @@ async function seedFromWallpaper(customPath?: string): Promise<{
   path: string;
   blur: string;
 }> {
-  let path: string;
-  try {
-    path = customPath || await invoke<string>("wallpaper_path");
-    if (!path) throw new Error("Empty wallpaper path");
-  } catch {
-    return {
-      seed: FALLBACK_SEED,
-      colors: [],
-      path: "",
-      blur: "",
-    };
-  }
+  const path = customPath || (await invoke<string>("wallpaper_path"));
+  if (!path) throw new Error("Empty wallpaper path");
+
   const img = new Image();
   // asset: protocol phục vụ từ origin khác nên canvas bị taint và `getImageData` ném lỗi.
   // Phải xin CORS tường minh thì mới đọc được pixel.
   img.crossOrigin = "anonymous";
   img.src = convertFileSrc(path);
-  try {
-    await img.decode();
-  } catch {
-    return {
-      seed: FALLBACK_SEED,
-      colors: [],
-      path: "",
-      blur: "",
-    };
-  }
+  await img.decode();
 
   const scale = SAMPLE_EDGE / Math.max(img.naturalWidth, img.naturalHeight);
   const w = Math.max(1, Math.round(img.naturalWidth * scale));
@@ -189,41 +171,50 @@ export function refreshSeed() {
 }
 
 /** Đổi nền riêng của app mà không động vào wallpaper Windows của người dùng. */
-export function setCustomWallpaper(path: string) {
-  const { setSeed, setOpts } = useThemeStore.getState();
-  setOpts({ wallpaperPath: path });
-  return seedFromWallpaper(path)
-    .then(({ seed, colors, path: resolved, blur }) =>
-      setSeed(seed, "wallpaper", resolved, "", blur, colors))
-    .catch((e) => setSeed(FALLBACK_SEED, "fallback", "", String(e?.message ?? e)));
+export function setCustomWallpaper(path: string, activateWallpaperSource = false) {
+  const { setOpts } = useThemeStore.getState();
+  setOpts(
+    activateWallpaperSource
+      ? { wallpaperPath: path, colorSource: "wallpaper" }
+      : { wallpaperPath: path },
+  );
+  return Promise.resolve();
 }
 
 export function useDesktopWallpaper() {
-  const { setSeed, setOpts } = useThemeStore.getState();
+  const { setOpts } = useThemeStore.getState();
   setOpts({ wallpaperPath: "" });
-  return seedFromWallpaper()
-    .then(({ seed, colors, path, blur }) => setSeed(seed, "wallpaper", path, "", blur, colors))
-    .catch((e) => setSeed(FALLBACK_SEED, "fallback", "", String(e?.message ?? e)));
+  return Promise.resolve();
 }
 
 /** Gọi một lần ở gốc cây React. Trả về scheme để nơi khác (xterm) dùng lại. */
 export function useTheme() {
   const { opts, seed, wallpaperColors, source, wallpaper, wallBlur, error, setSeed, setOpts } = useThemeStore();
 
-  // Bảng màu brand trên bề mặt phẳng thì ảnh nền không được dùng vào việc gì — không sinh
-  // màu, cũng không hiện ra sau panel. Quét nó vẫn là decode một tấm ảnh 4K rồi lượng tử
-  // hoá, ngay trên đường khởi động. Bỏ hẳn, và chạy lại ngay khi một trong hai đổi.
+  // Bảng màu brand/preset trên bề mặt phẳng thì không cần đọc wallpaper; còn ở chế độ
+  // glass hoặc wallpaper color source thì phải nạp để sinh `--wall-blur` / bảng màu.
   const needsWallpaper = opts.colorSource === "wallpaper" || opts.surfaceStyle === "glass";
 
   useEffect(() => {
     if (opts.colorSource === "preset") {
       const preset = COLOR_PRESETS.find((p) => p.id === opts.colorPreset) ?? COLOR_PRESETS[0];
-      setSeed(preset.seed, "preset", "");
-      return;
+      if (!needsWallpaper) {
+        setSeed(preset.seed, "preset", "");
+        return;
+      }
+      let cancelled = false;
+      seedFromWallpaper(opts.wallpaperPath || undefined)
+        .then(({ path, blur }) => {
+          if (!cancelled) setSeed(preset.seed, "preset", path, "", blur, []);
+        })
+        .catch(() => {
+          if (!cancelled) setSeed(preset.seed, "preset", "");
+        });
+      return () => {
+        cancelled = true;
+      };
     }
     if (!needsWallpaper) {
-      // Phải báo ra khỏi trạng thái `loading`, nếu không panel Cài đặt đứng mãi ở "đang
-      // tải" và `theme_report` không bao giờ được gửi cho bài kiểm.
       setSeed(BRAND_TEAL, "brand", "");
       return;
     }
@@ -233,7 +224,6 @@ export function useTheme() {
         if (!cancelled) setSeed(seed, "wallpaper", path, "", blur, colors);
       })
       .catch((e) => {
-        // Thà xấu còn hơn trắng bệch: vẫn có màu, và `source` nói rõ là đang chạy fallback.
         console.warn("Could not read wallpaper; using fallback colors:", e);
         if (!cancelled) setSeed(FALLBACK_SEED, "fallback", "", String(e?.message ?? e));
       });
@@ -267,6 +257,7 @@ export function useTheme() {
       opts.surfaceStyle === "glass" && wallBlur ? `url("${wallBlur}")` : "none",
     );
     document.documentElement.dataset.theme = opts.dark ? "dark" : "light";
+    document.documentElement.style.colorScheme = opts.dark ? "dark" : "light";
     if (source === "loading") return;
     // No-op trừ khi bài kiểm bật NONAME_THEME_DUMP.
     invoke("theme_report", {

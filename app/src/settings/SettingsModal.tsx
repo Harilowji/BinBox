@@ -82,7 +82,7 @@ export function SettingsModal({ onClose }: Props) {
   const setWeError = useBackgroundStore((s) => s.setWeError);
   const [page, setPage] = useState<Page>("display");
   const [logoMissing, setLogoMissing] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.2.6");
+  const [appVersion, setAppVersion] = useState("0.2.7");
   const [devUpdateConfirm, setDevUpdateConfirm] = useState(false);
   const [devUpdateStatus, setDevUpdateStatus] = useState<string | null>(null);
   const devUpdateTimerRef = useRef<number | null>(null);

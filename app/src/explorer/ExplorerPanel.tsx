@@ -38,6 +38,10 @@ const DRIVE_ICONS: Record<string, ReactNode> = {
 };
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "avif"]);
+/** Không giải mã ảnh gốc >512 KB cho icon 28×28px để tránh phình RAM/VRAM trên thư mục ảnh 4K. */
+const MAX_THUMB_BYTES = 512 * 1024;
+const MAX_NAV_HISTORY = 50;
+const INITIAL_VISIBLE_ENTRIES = 250;
 
 /** Đuôi file viết thường, không kèm dấu chấm. Không có đuôi (hoặc file ẩn kiểu ".gitignore") trả rỗng. */
 function extOf(name: string): string {
@@ -94,6 +98,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   const [drives, setDrives] = useState<DriveInfo[]>([]);
   const [brokenThumbs, setBrokenThumbs] = useState<Set<string>>(new Set());
   const [showHidden, setShowHidden] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_ENTRIES);
 
   const { ref: barRef, width } = usePanelWidth<HTMLDivElement>();
   const focused = useSessions((s) => s.focused);
@@ -128,6 +133,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
         });
         if (!mountedRef.current || reqId !== loadRequestIdRef.current) return false;
         setListing(res);
+        setVisibleLimit(INITIAL_VISIBLE_ENTRIES);
         setBrokenThumbs((prev) => (prev.size > 0 ? new Set() : prev));
         setLocationDraft(res.path);
         setFilter("");
@@ -136,6 +142,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
         return true;
       } catch (reason) {
         if (!mountedRef.current || reqId !== loadRequestIdRef.current) return false;
+        setListing(null);
         setError(String(reason));
         return false;
       } finally {
@@ -172,10 +179,10 @@ export function ExplorerPanel({ panelKey, path }: Props) {
   const go = (target: string) => {
     const from = listing?.path;
     if (from && from !== target) {
-      setPast((p) => [...p, from]);
+      setPast((p) => [...p, from].slice(-MAX_NAV_HISTORY));
       setFuture([]);
     }
-    void load(target);
+    return load(target);
   };
 
   const goBack = useCallback(() => {
@@ -183,7 +190,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
     const prev = past[past.length - 1];
     setPast((p) => p.slice(0, -1));
     const from = listing?.path;
-    if (from) setFuture((f) => [from, ...f]);
+    if (from) setFuture((f) => [from, ...f].slice(0, MAX_NAV_HISTORY));
     void load(prev);
   }, [past, listing, load]);
 
@@ -192,7 +199,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
     const next = future[0];
     setFuture((f) => f.slice(1));
     const from = listing?.path;
-    if (from) setPast((p) => [...p, from]);
+    if (from) setPast((p) => [...p, from].slice(-MAX_NAV_HISTORY));
     void load(next);
   }, [future, listing, load]);
 
@@ -463,7 +470,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
                 event.preventDefault();
                 const target = locationDraft.trim();
                 if (!target) return;
-                void load(target).then((ok) => ok && setEditingLocation(false));
+                void go(target).then((ok) => ok && setEditingLocation(false));
               }}
             >
               <input
@@ -517,9 +524,14 @@ export function ExplorerPanel({ panelKey, path }: Props) {
         {!loading && !error && entries.length === 0 && (
           <div className="pv-loading">{filter ? "No matching items" : "Folder is empty"}</div>
         )}
-        {entries.map((e) => {
+        {!error &&
+          entries.slice(0, visibleLimit).map((e) => {
             const ext = e.is_dir ? "" : extOf(e.name);
-            const showThumb = !e.is_dir && IMAGE_EXTS.has(ext) && !brokenThumbs.has(e.path);
+            const showThumb =
+              !e.is_dir &&
+              IMAGE_EXTS.has(ext) &&
+              e.size_bytes <= MAX_THUMB_BYTES &&
+              !brokenThumbs.has(e.path);
             return (
               <button
                 key={e.path}
@@ -537,6 +549,7 @@ export function ExplorerPanel({ panelKey, path }: Props) {
                       src={convertFileSrc(e.path)}
                       alt=""
                       loading="lazy"
+                      decoding="async"
                       draggable={false}
                       onError={() =>
                         setBrokenThumbs((s) => (s.has(e.path) ? s : new Set(s).add(e.path)))
@@ -551,6 +564,17 @@ export function ExplorerPanel({ panelKey, path }: Props) {
               </button>
             );
           })}
+        {!error && entries.length > visibleLimit && (
+          <div className="ex-more">
+            <button
+              type="button"
+              className="ai-action-btn"
+              onClick={() => setVisibleLimit((n) => n + INITIAL_VISIBLE_ENTRIES)}
+            >
+              Load more ({entries.length - visibleLimit} remaining)
+            </button>
+          </div>
+        )}
       </div>
 
       <ContextMenu menu={menu} onClose={closeMenu} />

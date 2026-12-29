@@ -9,13 +9,14 @@ import {
   surfaceLabel,
   type SurfaceHole,
 } from "./nativeBrowser";
-import { shellFloatRects } from "./surfaceVisibility";
+import { shellFloatRects, subscribeShellFloats } from "./surfaceVisibility";
+import { useSessions } from "../store/sessions";
 
 type Props = {
   panelKey: string;
   /** URL nạp lúc tạo cửa sổ. Đổi URL sau đó đi qua `browser_navigate`, không dựng lại. */
   initialUrl: string;
-  /** True khi có modal/palette của Tethys đang mở, hoặc panel không nằm trong workspace hiện tại. */
+  /** True khi có modal/palette/menu của BinBox đang mở, hoặc panel không nằm trong workspace hiện tại. */
   hidden?: boolean;
   onReady: (label: string) => void;
   onError: (message: string) => void;
@@ -52,13 +53,16 @@ function panelCornerRadius() {
   const raw = getComputedStyle(document.documentElement).getPropertyValue("--r-panel");
   const parsed = Number.parseFloat(raw);
   // Trừ 1px viền panel: vùng nội dung nằm *bên trong* viền nên bo hẹp hơn đúng chừng đó.
-  return (Number.isFinite(parsed) ? parsed : 18) - 1;
+  return Math.max(0, (Number.isFinite(parsed) ? parsed : 18) - 1);
 }
+
+/** Số khung hình đứng yên liên tiếp trước khi tạm nghỉ vòng đo rAF để trả CPU về 0%. */
+const IDLE_SETTLE_FRAMES = 20;
 
 /**
  * Tauri's child-Webview API still maps to Window::add_child, which is broken on our
  * current Windows/Tauri stack. This uses a borderless owned WebviewWindow instead and
- * pins it to this DOM slot. The iframe in WebPanel remains visible until creation works.
+ * pins it to this DOM slot.
  */
 export function NativeBrowserSurface({
   panelKey,
@@ -74,12 +78,17 @@ export function NativeBrowserSurface({
   const focusRef = useRef(onFocus);
   const urlRef = useRef(initialUrl);
   const hiddenRef = useRef(hidden);
+  const wakeRef = useRef<(() => void) | null>(null);
 
   readyRef.current = onReady;
   errorRef.current = onError;
   focusRef.current = onFocus;
   urlRef.current = initialUrl;
   hiddenRef.current = hidden;
+
+  useEffect(() => {
+    wakeRef.current?.();
+  }, [hidden]);
 
   useEffect(() => {
     if (!supportsNativeBrowser()) return;
@@ -95,13 +104,8 @@ export function NativeBrowserSurface({
     let shown = false;
     let announced = false;
     let applying = false;
+    let idleFrames = 0;
 
-    /**
-     * Gốc toạ độ là **inner** position — góc trên trái của vùng client, đúng chỗ mà
-     * `getBoundingClientRect()` lấy làm mốc. `outerPosition()` là hình chữ nhật của cả cửa
-     * sổ: trên Windows nó còn tính cả viền kéo giãn vô hình, nên overlay bị lệch đi vài
-     * pixel và tràn ra khỏi tile. Cache lại vì mỗi lần đọc là một chuyến IPC.
-     */
     let origin: { x: number; y: number } | null = null;
     let scale = 1;
     let applied: Bounds | null = null;
@@ -111,28 +115,6 @@ export function NativeBrowserSurface({
     surfaceLeases.set(label, lease);
     const ownsLease = () => !disposed && surfaceLeases.get(label) === lease;
 
-    const refreshWindowGeometry = async () => {
-      try {
-        const [position, factor] = await Promise.all([
-          mainWindow.innerPosition(),
-          mainWindow.scaleFactor(),
-        ]);
-        if (!ownsLease()) return;
-        origin = { x: position.x, y: position.y };
-        scale = factor;
-        // Cửa sổ chính vừa dời đi: rect trong DOM không đổi nhưng chỗ đứng trên màn hình thì có.
-        applied = null;
-      } catch (error) {
-        if (ownsLease()) errorRef.current(String(error));
-      }
-    };
-
-    /**
-     * Dock và thanh trên nổi *trên* canvas, còn overlay là cửa sổ owned nên Windows luôn vẽ
-     * nó trên main window — chúng sẽ bị che. Cắt đúng vùng của chúng ra khỏi overlay là cách
-     * duy nhất để chúng lộ ra, và rẻ hơn hẳn việc giấu cả trang đi mỗi lần con trỏ chạm đáy.
-     * Toạ độ quy về gốc của chính overlay, vì region tính theo cửa sổ chứ không theo màn hình.
-     */
     const measureHoles = (rect: DOMRect): SurfaceHole[] => {
       const holes: SurfaceHole[] = [];
       for (const float of shellFloatRects()) {
@@ -142,18 +124,13 @@ export function NativeBrowserSurface({
         const bottom = Math.min(rect.bottom, float.bottom);
         if (right - left < 1 || bottom - top < 1) continue;
 
-        // Chỉ dùng phần giao để quyết định có cần khoét hay không. Hình học của lỗ vẫn
-        // phải là *toàn bộ* hòn đảo: nếu dock cắt qua mép trái của browser mà ta dựng
-        // một round-rect mới từ chính phần giao, Windows sẽ bo thêm một góc giả ngay giữa
-        // dock. Kết quả là một miếng trang web hình lưỡi liềm đè lên icon nằm ở đường biên.
-        // GDI chấp nhận toạ độ âm và tự clip region vào cửa sổ, nên giữ nguyên gốc thật.
+        const cssRadius = typeof float.cornerRadius === "number" ? float.cornerRadius : 0;
         holes.push({
           x: Math.floor((float.left - rect.left) * scale),
           y: Math.floor((float.top - rect.top) * scale),
           w: Math.ceil(float.width * scale),
           h: Math.ceil(float.height * scale),
-          // Bo theo chính hòn đảo, không theo panel: dock là một viên thuốc bo tròn hết cỡ.
-          radius: Math.round(Math.min(float.height, float.width) * 0.5 * scale),
+          radius: Math.round(cssRadius * scale),
         });
       }
       return holes;
@@ -162,6 +139,7 @@ export function NativeBrowserSurface({
     const measure = (): { bounds: Bounds; visible: boolean; holes: SurfaceHole[] } | null => {
       if (!origin || !slotRef.current) return null;
       const rect = slotRef.current.getBoundingClientRect();
+      const visible = !hiddenRef.current && !document.hidden && rect.width >= 1 && rect.height >= 1;
       const bounds: Bounds = {
         x: Math.round(origin.x + rect.left * scale),
         y: Math.round(origin.y + rect.top * scale),
@@ -170,8 +148,9 @@ export function NativeBrowserSurface({
       };
       return {
         bounds,
-        visible: !hiddenRef.current && rect.width >= 1 && rect.height >= 1,
-        holes: measureHoles(rect),
+        visible,
+        // Không gọi getComputedStyle/querySelectorAll cho lỗ khoét khi overlay đang ẩn.
+        holes: visible ? measureHoles(rect) : [],
       };
     };
 
@@ -185,6 +164,10 @@ export function NativeBrowserSurface({
             await browserWindow.hide();
           }
           appliedHidden = true;
+          if (!announced) {
+            announced = true;
+            readyRef.current(label);
+          }
           return;
         }
 
@@ -195,8 +178,6 @@ export function NativeBrowserSurface({
         if (resized) {
           await browserWindow.setSize(new PhysicalSize(bounds.w, bounds.h));
         }
-        // Region tính theo kích thước cửa sổ, nên đổi cỡ là phải dựng lại; lỗ thì đổi mỗi
-        // khi dock trượt vào/ra. Chỉ bo hai góc dưới: hai góc trên nằm sát thanh địa chỉ.
         if (resized || !sameHoles(appliedHoles, holes)) {
           await setNativeShape(
             label,
@@ -223,25 +204,105 @@ export function NativeBrowserSurface({
     };
 
     /**
-     * Panel không chỉ đổi *kích thước*: nó còn trượt sang chỗ khác khi split, đóng panel
-     * hàng xóm hay đổi workspace. `ResizeObserver` mù với những lần đó, nên chỗ đứng phải
-     * được đo lại mỗi khung hình. Đo là một `getBoundingClientRect()`; chỉ khi số đo thật
-     * sự khác lần trước mới có IPC, nên lúc đứng yên vòng lặp này gần như không tốn gì.
+     * Đồng bộ vị trí/lỗ khoét theo nhu cầu: chạy rAF mượt trong lúc layout, cửa sổ hoặc
+     * dock/titlebar đang trượt, rồi tự dừng sau `IDLE_SETTLE_FRAMES` khung hình đứng yên
+     * (và dừng ngay khi ẩn/thu nhỏ) để CPU idle về 0%.
      */
     const tick = () => {
-      frame = requestAnimationFrame(tick);
-      if (!ownsLease() || !created || applying) return;
-      const next = measure();
-      if (!next) return;
-      if (
-        next.visible === !appliedHidden &&
-        sameBounds(applied, next.bounds) &&
-        sameHoles(appliedHoles, next.holes)
-      ) {
+      frame = null;
+      if (!ownsLease()) return;
+      if (!created) {
+        // Đợi cửa sổ hoàn tất khởi tạo rồi dừng nếu đã dispose.
+        if (idleFrames < IDLE_SETTLE_FRAMES) {
+          idleFrames += 1;
+          frame = requestAnimationFrame(tick);
+        }
         return;
       }
+      if (document.hidden || (hiddenRef.current && appliedHidden === true)) {
+        return;
+      }
+      if (applying) {
+        frame = requestAnimationFrame(tick);
+        return;
+      }
+      const next = measure();
+      if (!next) {
+        if (idleFrames < IDLE_SETTLE_FRAMES) {
+          idleFrames += 1;
+          frame = requestAnimationFrame(tick);
+        }
+        return;
+      }
+      const unchanged =
+        next.visible === !appliedHidden &&
+        sameBounds(applied, next.bounds) &&
+        sameHoles(appliedHoles, next.holes);
+
+      if (unchanged) {
+        idleFrames += 1;
+        if (idleFrames < IDLE_SETTLE_FRAMES) {
+          frame = requestAnimationFrame(tick);
+        }
+        return;
+      }
+
+      idleFrames = 0;
       void apply(next.bounds, next.visible, next.holes);
+      frame = requestAnimationFrame(tick);
     };
+
+    const wake = () => {
+      if (!ownsLease()) return;
+      idleFrames = 0;
+      if (frame === null) {
+        frame = requestAnimationFrame(tick);
+      }
+    };
+    wakeRef.current = wake;
+
+    const refreshWindowGeometry = async () => {
+      try {
+        const [position, factor] = await Promise.all([
+          mainWindow.innerPosition(),
+          mainWindow.scaleFactor(),
+        ]);
+        if (!ownsLease()) return;
+        origin = { x: position.x, y: position.y };
+        scale = factor;
+        applied = null;
+        wake();
+      } catch (error) {
+        if (ownsLease()) errorRef.current(String(error));
+      }
+    };
+
+    const ro = slotRef.current ? new ResizeObserver(wake) : null;
+    if (ro && slotRef.current) ro.observe(slotRef.current);
+
+    const unsubSessions = useSessions.subscribe((next, prev) => {
+      if (
+        next.tree !== prev.tree ||
+        next.activeWorkspaceId !== prev.activeWorkspaceId ||
+        next.drag !== prev.drag
+      ) {
+        wake();
+      }
+    });
+    const unsubFloats = subscribeShellFloats(wake);
+
+    // Đánh thức vòng đo khi dock/titlebar chuyển động (hover/transition) hoặc tab đổi visibility.
+    const onFloatActivity = (e: Event) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest?.(".dock-wrap, .titlebar, .notice")) wake();
+    };
+    const onVisibility = () => wake();
+    document.addEventListener("pointerover", onFloatActivity, true);
+    document.addEventListener("pointerout", onFloatActivity, true);
+    document.addEventListener("transitionrun", onFloatActivity, true);
+    document.addEventListener("transitionend", onFloatActivity, true);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("resize", wake);
 
     const start = async () => {
       const registerUnlisten = (fn: () => void) => {
@@ -283,18 +344,25 @@ export function NativeBrowserSurface({
         });
         browserWindow = nextWindow;
 
-        const offCreated = await nextWindow.once("tauri://created", () => {
+        // KHÔNG đẩy `tauri://created` vào `unlisteners`: nếu panel unmount trong lúc Rust
+        // đang tạo WebviewWindow bất đồng bộ, callback one-shot này BẮT BUỘC phải sống
+        // tới khi nhận sự kiện để đóng cửa sổ vừa tạo, tránh rò rỉ process msedgewebview2.
+        await nextWindow.once("tauri://created", () => {
           if (!ownsLease()) {
             void nextWindow.close().catch(() => {});
             return;
           }
           created = true;
-          // Gắn handler trước khi hiện: điều hướng đầu tiên cũng phải đến được chrome.
           void attachNativeBrowser(label).catch((error) => {
             if (ownsLease()) errorRef.current(String(error));
           });
+          if (hiddenRef.current && !announced) {
+            announced = true;
+            readyRef.current(label);
+          }
+          wake();
         });
-        if (!registerUnlisten(offCreated)) return;
+        if (!ownsLease()) return;
 
         const offError = await nextWindow.once<unknown>("tauri://error", (event) => {
           if (ownsLease()) errorRef.current(String(event.payload));
@@ -311,8 +379,6 @@ export function NativeBrowserSurface({
           mainWindow.onScaleChanged(() => {
             if (ownsLease()) void refreshWindowGeometry();
           }),
-          // Không bao giờ gọi `setFocus()` ở chiều ngược lại: overlay giành lại focus sẽ
-          // cướp con trỏ khỏi thanh địa chỉ ngay khi người dùng vừa bấm vào nó.
           nextWindow.onFocusChanged(({ payload: focused }) => {
             if (focused && ownsLease()) focusRef.current();
           }),
@@ -326,14 +392,24 @@ export function NativeBrowserSurface({
     };
 
     void start();
-    frame = requestAnimationFrame(tick);
+    wake();
 
     return () => {
       disposed = true;
+      wakeRef.current = null;
       if (surfaceLeases.get(label) === lease) surfaceLeases.delete(label);
       if (frame !== null) cancelAnimationFrame(frame);
+      ro?.disconnect();
+      unsubSessions();
+      unsubFloats();
+      document.removeEventListener("pointerover", onFloatActivity, true);
+      document.removeEventListener("pointerout", onFloatActivity, true);
+      document.removeEventListener("transitionrun", onFloatActivity, true);
+      document.removeEventListener("transitionend", onFloatActivity, true);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("resize", wake);
       for (const unlisten of unlisteners) unlisten();
-      if (browserWindow) void browserWindow.close().catch(() => {});
+      if (browserWindow && created) void browserWindow.close().catch(() => {});
     };
   }, [panelKey]);
 

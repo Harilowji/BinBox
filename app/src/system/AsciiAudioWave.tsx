@@ -4,6 +4,9 @@ import { invoke } from "@tauri-apps/api/core";
 const WIDTH = 64;
 const VIEW_WIDTH = 960;
 const VIEW_HEIGHT = 92;
+const ACTIVE_POLL_MS = 90;
+const SILENT_POLL_MS = 350;
+const SETTLE_EPSILON = 0.015;
 
 function smoothPath(levels: number[], scale = 1, offset = 0): string {
   if (!levels.length) return "";
@@ -30,13 +33,15 @@ const INITIAL_PATH = smoothPath(EMPTY_LEVELS);
 const INITIAL_FILL = `${INITIAL_PATH} L ${VIEW_WIDTH} ${VIEW_HEIGHT} L 0 ${VIEW_HEIGHT} Z`;
 const INITIAL_ECHO = smoothPath(EMPTY_LEVELS, 0.72, 9);
 
-/** Sóng ASCII nhận trực tiếp mức âm thanh WASAPI loopback từ output Windows. */
+/** Sóng ASCII nhận trực tiếp mức âm thanh WASAPI loopback từ output Windows.
+ *  Tự dừng hẳn vòng rAF khi sóng đã về phẳng (im lặng) để không ăn CPU/GPU nền. */
 export function AsciiAudioWave() {
   const targetLevels = useRef<number[]>(Array(WIDTH).fill(0));
   const shownLevels = useRef<number[]>(Array(WIDTH).fill(0));
   const echoRef = useRef<SVGPathElement>(null);
   const fillRef = useRef<SVGPathElement>(null);
   const lineRef = useRef<SVGPathElement>(null);
+  const startAnimationRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     invoke("audio_set_active", { active: true }).catch(() => {});
@@ -47,43 +52,98 @@ export function AsciiAudioWave() {
 
   useEffect(() => {
     let alive = true;
+    let frame: number | null = null;
+
+    const drawCurrent = () => {
+      const shown = shownLevels.current;
+      const path = smoothPath(shown);
+      lineRef.current?.setAttribute("d", path);
+      fillRef.current?.setAttribute("d", `${path} L ${VIEW_WIDTH} ${VIEW_HEIGHT} L 0 ${VIEW_HEIGHT} Z`);
+      echoRef.current?.setAttribute("d", smoothPath(shown, 0.72, 9));
+    };
+
+    const animate = () => {
+      frame = null;
+      if (!alive || document.hidden) return;
+      const shown = shownLevels.current;
+      const target = targetLevels.current;
+      let maxDelta = 0;
+      for (let index = 0; index < shown.length; index += 1) {
+        const diff = target[index] - shown[index];
+        if (Math.abs(diff) <= SETTLE_EPSILON) {
+          shown[index] = target[index];
+        } else {
+          shown[index] += diff * 0.16;
+          const rem = Math.abs(target[index] - shown[index]);
+          if (rem > maxDelta) maxDelta = rem;
+        }
+      }
+      drawCurrent();
+      if (maxDelta > SETTLE_EPSILON) {
+        frame = window.requestAnimationFrame(animate);
+      }
+    };
+
+    const startAnimation = () => {
+      if (!alive || document.hidden || frame !== null) return;
+      frame = window.requestAnimationFrame(animate);
+    };
+    startAnimationRef.current = startAnimation;
+
+    return () => {
+      alive = false;
+      startAnimationRef.current = () => {};
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
+  }, []);
+
+  useEffect(() => {
+    let alive = true;
     let pending = false;
+    let timer: number | null = null;
+
+    const scheduleNext = (delayMs: number) => {
+      if (!alive) return;
+      timer = window.setTimeout(tick, delayMs);
+    };
+
     const tick = () => {
+      timer = null;
+      if (!alive) return;
+      if (document.hidden) {
+        scheduleNext(SILENT_POLL_MS);
+        return;
+      }
       if (pending) return;
       pending = true;
       invoke<AudioLevels>("audio_levels")
         .then((next) => {
           if (!alive) return;
-          targetLevels.current = Array.from({ length: WIDTH }, (_, index) => next.levels[index] ?? 0);
+          const nextArr = Array.from({ length: WIDTH }, (_, index) => next.levels[index] ?? 0);
+          targetLevels.current = nextArr;
+          const shown = shownLevels.current;
+          let activeAudio = false;
+          let needsAnimate = false;
+          for (let i = 0; i < WIDTH; i += 1) {
+            if (nextArr[i] > 0) activeAudio = true;
+            if (Math.abs(nextArr[i] - shown[i]) > SETTLE_EPSILON) needsAnimate = true;
+          }
+          if (needsAnimate) startAnimationRef.current();
+          scheduleNext(activeAudio ? ACTIVE_POLL_MS : SILENT_POLL_MS);
         })
-        .catch(() => {})
-        .finally(() => { pending = false; });
+        .catch(() => {
+          scheduleNext(SILENT_POLL_MS);
+        })
+        .finally(() => {
+          pending = false;
+        });
     };
+
     tick();
-    const timer = window.setInterval(tick, 90);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
     };
-  }, []);
-
-  useEffect(() => {
-    let frame = 0;
-    const animate = () => {
-      const shown = shownLevels.current;
-      const target = targetLevels.current;
-      for (let index = 0; index < shown.length; index += 1) {
-        shown[index] += (target[index] - shown[index]) * 0.14;
-      }
-
-      const path = smoothPath(shown);
-      lineRef.current?.setAttribute("d", path);
-      fillRef.current?.setAttribute("d", `${path} L ${VIEW_WIDTH} ${VIEW_HEIGHT} L 0 ${VIEW_HEIGHT} Z`);
-      echoRef.current?.setAttribute("d", smoothPath(shown, 0.72, 9));
-      frame = window.requestAnimationFrame(animate);
-    };
-    frame = window.requestAnimationFrame(animate);
-    return () => window.cancelAnimationFrame(frame);
   }, []);
 
   return (

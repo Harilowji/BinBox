@@ -1,26 +1,30 @@
-import { useState, useEffect } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 
 type Props = {
   path: string;
+  rev?: number;
   onDimensions?: (dim: { width: number; height: number }) => void;
 };
 
-export function ImagePreview({ path, onDimensions }: Props) {
-  const [src, setSrc] = useState("");
+export function ImagePreview({ path, rev = 0, onDimensions }: Props) {
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const src = useMemo(() => {
     try {
-      setSrc(convertFileSrc(path));
-      setError(null);
-    } catch (e) {
-      setError(String(e));
+      const base = convertFileSrc(path);
+      return rev > 0 ? `${base}${base.includes("?") ? "&" : "?"}v=${rev}` : base;
+    } catch {
+      return "";
     }
-  }, [path]);
+  }, [path, rev]);
 
-  if (error) {
-    return <div className="pv-err">Could not load image: {error}</div>;
+  useEffect(() => {
+    setError(src ? null : "Invalid image path");
+  }, [src]);
+
+  if (error || !src) {
+    return <div className="pv-err">Could not load image: {error || "Unavailable"}</div>;
   }
 
   return (
@@ -29,6 +33,7 @@ export function ImagePreview({ path, onDimensions }: Props) {
         src={src}
         alt={path}
         className="pv-img"
+        decoding="async"
         onLoad={(e) => {
           const img = e.currentTarget;
           onDimensions?.({ width: img.naturalWidth, height: img.naturalHeight });

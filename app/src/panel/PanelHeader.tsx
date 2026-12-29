@@ -12,6 +12,7 @@ import {
 import { useSessions } from "../store/sessions";
 import { usePanelDrag } from "../layout/usePanelDrag";
 import { usePanelWidth } from "./usePanelWidth";
+import { acquireSurfaceBlocker } from "../web/surfaceVisibility";
 
 export type HeadAction = {
   id: string;
@@ -97,9 +98,10 @@ export const PanelHeader = memo(function PanelHeader({ panelKey, kind, icon, tit
     setMenuPos((prev) => (prev && prev.top === top && prev.left === left ? prev : { top, left }));
   }, [menuOpen]);
 
-  // Bấm ra ngoài thì đóng menu. `mouseleave` không đủ: bấm sang panel khác vẫn để menu treo.
+  // Bấm ra ngoài thì đóng menu, đồng thời ẩn native WebView2 để menu tràn không bị che.
   useEffect(() => {
     if (!menuOpen) return;
+    const releaseBlocker = acquireSurfaceBlocker("panel-menu");
     const onDown = (e: PointerEvent) => {
       const t = e.target as globalThis.Node;
       if (!wrapRef.current?.contains(t) && !menuRef.current?.contains(t)) setMenuOpen(false);
@@ -110,6 +112,7 @@ export const PanelHeader = memo(function PanelHeader({ panelKey, kind, icon, tit
     window.addEventListener("pointerdown", onDown, true);
     window.addEventListener("keydown", onKey);
     return () => {
+      releaseBlocker();
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey);
     };
@@ -123,13 +126,13 @@ export const PanelHeader = memo(function PanelHeader({ panelKey, kind, icon, tit
   const splitActions: HeadAction[] = [
     {
       id: "split-row",
-      label: "Split to the right (Ctrl+Shift+E)",
+      label: "Split panel right",
       icon: <SquareSplitHorizontal size={ICON} />,
       onClick: () => split("row", undefined, panelKey),
     },
     {
       id: "split-col",
-      label: "Split below (Ctrl+Shift+O)",
+      label: "Split panel below",
       icon: <SquareSplitVertical size={ICON} />,
       onClick: () => split("col", undefined, panelKey),
     },

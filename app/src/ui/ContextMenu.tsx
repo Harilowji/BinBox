@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { ReactNode } from "react";
+import { acquireSurfaceBlocker } from "../web/surfaceVisibility";
 
 export type MenuItem = {
   id: string;
@@ -58,6 +59,7 @@ export function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () =>
 
   useEffect(() => {
     if (!menu) return;
+    const releaseBlocker = acquireSurfaceBlocker("context-menu");
     const close = () => onClose();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -65,22 +67,16 @@ export function ContextMenu({ menu, onClose }: { menu: MenuState; onClose: () =>
         onClose();
       }
     };
-    // Bỏ qua cú bấm rơi vào chính menu. `stopPropagation` trên phần tử không cứu được:
-    // listener này ở **pha capture** của `window`, nó chạy trước khi sự kiện kịp đi xuống —
-    // không lọc thì mọi cú bấm đều đóng menu ở `mousedown`, React gỡ nút đi, và `click`
-    // không bao giờ tới nơi. Tức là menu hiện ra để nhìn chứ không bấm được.
     const onDown = (e: MouseEvent) => {
       if (ref.current?.contains(e.target as Node)) return;
       onClose();
     };
-    // `capture` cho `mousedown`: bấm ra ngoài là đóng menu, kể cả khi thứ bị bấm là một
-    // nút tự chặn sự kiện. `scroll` cũng đóng — menu neo theo toạ độ màn hình, cuộn xong
-    // nó sẽ trỏ nhầm hàng.
     window.addEventListener("keydown", onKey, { capture: true });
     window.addEventListener("mousedown", onDown, { capture: true });
     window.addEventListener("resize", close);
     window.addEventListener("scroll", close, { capture: true });
     return () => {
+      releaseBlocker();
       window.removeEventListener("keydown", onKey, { capture: true });
       window.removeEventListener("mousedown", onDown, { capture: true });
       window.removeEventListener("resize", close);

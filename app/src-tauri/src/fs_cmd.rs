@@ -192,9 +192,27 @@ pub fn fs_read_text(path: String) -> Result<String, String> {
     String::from_utf8(buf).map_err(|e| format!("Could not read UTF-8 content: {e}"))
 }
 
+pub fn validate_write_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Empty path".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Blocked control characters in path".to_string());
+    }
+    if is_unc_path(trimmed) {
+        return Err(format!("Blocked UNC path: {trimmed}"));
+    }
+    if has_ntfs_ads_colon(trimmed) {
+        return Err(format!("Blocked NTFS alternate data stream path: {trimmed}"));
+    }
+    Ok(trimmed.to_string())
+}
+
 #[tauri::command]
 pub fn fs_write_text(path: String, content: String) -> Result<(), String> {
-    let p = Path::new(&path);
+    let safe_path = validate_write_path(&path)?;
+    let p = Path::new(&safe_path);
     let parent_dir = match p.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             if !parent.exists() {
@@ -364,6 +382,15 @@ pub fn fs_list_dir(
             Ok(m) => m,
             Err(_) => continue,
         };
+        #[cfg(windows)]
+        if !include_hidden {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+            const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+            if (meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) != 0 {
+                continue;
+            }
+        }
         let modified_ms = meta
             .modified()
             .ok()

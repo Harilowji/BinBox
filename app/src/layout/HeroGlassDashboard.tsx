@@ -35,7 +35,7 @@ export function HeroGlassDashboard({
 }: Props) {
   const [now, setNow] = useState<Date>(new Date());
   const [recentProjects, setRecentProjects] = useState<string[]>(() => getSavedRecentProjects());
-  const [appVersion, setAppVersion] = useState<string>("0.2.6");
+  const [appVersion, setAppVersion] = useState<string>("0.2.7");
 
   useEffect(() => {
     let alive = true;
@@ -54,10 +54,39 @@ export function HeroGlassDashboard({
         if (alive && v) setAppVersion(v);
       })
       .catch(() => {});
-    const timer = window.setInterval(() => setNow(new Date()), 1000);
+    let timer: number | null = null;
+    const stopClock = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startClock = () => {
+      if (document.hidden || !document.hasFocus()) {
+        stopClock();
+        return;
+      }
+      setNow(new Date());
+      if (timer === null) {
+        timer = window.setInterval(() => {
+          if (document.hidden || !document.hasFocus()) {
+            stopClock();
+            return;
+          }
+          setNow(new Date());
+        }, 1000);
+      }
+    };
+    startClock();
+    window.addEventListener("focus", startClock);
+    window.addEventListener("blur", stopClock);
+    document.addEventListener("visibilitychange", startClock);
     return () => {
       alive = false;
-      window.clearInterval(timer);
+      stopClock();
+      window.removeEventListener("focus", startClock);
+      window.removeEventListener("blur", stopClock);
+      document.removeEventListener("visibilitychange", startClock);
     };
   }, []);
 
@@ -192,6 +221,15 @@ export function HeroGlassDashboard({
             </div>
           </div>
         )}
+
+        {/* Quick Keyboard Shortcuts Strip */}
+        <footer className="hero-shortcuts-bar" aria-label="Keyboard shortcuts">
+          <span className="hero-shortcut-item"><kbd>Ctrl+K</kbd> Commands</span>
+          <span className="hero-shortcut-item"><kbd>Ctrl+,</kbd> Settings</span>
+          <span className="hero-shortcut-item"><kbd>Ctrl+T</kbd> Terminal</span>
+          <span className="hero-shortcut-item"><kbd>Ctrl+Shift+D</kbd> Duplicate</span>
+          <span className="hero-shortcut-item"><kbd>Alt+1..9</kbd> Workspaces</span>
+        </footer>
       </div>
     </div>
   );

@@ -91,8 +91,12 @@ pub fn sysfetch_logo_pick(app: AppHandle) -> Result<Option<String>, String> {
         .join("assets");
     std::fs::create_dir_all(&logo_dir).map_err(|error| error.to_string())?;
 
-    let target = logo_dir.join(format!("sysfetch-logo.{extension}"));
-    let temporary = logo_dir.join("sysfetch-logo.tmp");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let target = logo_dir.join(format!("sysfetch-logo-{stamp}.{extension}"));
+    let temporary = logo_dir.join(format!("sysfetch-logo-{stamp}.tmp"));
     std::fs::copy(&source, &temporary).map_err(|error| error.to_string())?;
     if target.exists() {
         std::fs::remove_file(&target).map_err(|error| error.to_string())?;
@@ -114,7 +118,7 @@ pub fn sysfetch_logo_pick(app: AppHandle) -> Result<Option<String>, String> {
                 && path
                     .file_name()
                     .and_then(|value| value.to_str())
-                    .is_some_and(|name| name.starts_with("sysfetch-logo."));
+                    .is_some_and(|name| name.starts_with("sysfetch-logo"));
             if is_old_logo {
                 let _ = std::fs::remove_file(path);
             }

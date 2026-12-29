@@ -218,6 +218,54 @@ fn hash_path(path: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// Ghi file nhị phân nguyên tử bằng tệp tạm định danh duy nhất + đổi tên nguyên tử
+/// để tránh hỏng cache khi hai tác vụ Wallpaper Engine chạy đồng thời.
+fn write_file_atomic(target: &Path, data: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = target.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("part.{}.{seq}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        std::fs::write(&tmp, data)?;
+        replace_file_atomic(&tmp, target)
+    })();
+    if let Err(err) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            from_w.as_ptr(),
+            to_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
+
 /// Trích xuất ảnh PNG hoặc JPEG HD/4K nhúng trong texture file (.tex) của Scene Wallpaper.
 /// Thuật toán chính xác từ WESyncServer.js (lines 180-280).
 fn carve_embedded_image<R: Read + Seek>(
@@ -257,22 +305,20 @@ fn carve_embedded_image<R: Read + Seek>(
         if let Some(iend_rel) = buf[png_start..].windows(PNG_IEND.len()).position(|w| w == PNG_IEND) {
             let png_end = png_start + iend_rel + PNG_IEND.len();
             let png_data = &buf[png_start..png_end];
-            let _ = std::fs::create_dir_all(cache_dir);
-            if std::fs::write(&cached_png, png_data).is_ok() {
+            if write_file_atomic(&cached_png, png_data).is_ok() {
                 return Some(cached_png);
             }
         }
     }
 
-    // 2. Tìm cấu trúc ảnh JPEG gốc (\xff\xd8\xff ... \xff\xd9)
+    // 2. Tìm cấu trúc ảnh JPEG gốc (\xff\xd8\xff ... \xff\xd9 cuối cùng để không cắt nhầm EXIF thumbnail)
     const JPG_HEADER: &[u8] = b"\xff\xd8\xff";
     const JPG_EOI: &[u8] = b"\xff\xd9";
     if let Some(jpg_start) = buf.windows(JPG_HEADER.len()).position(|w| w == JPG_HEADER) {
-        if let Some(eoi_rel) = buf[jpg_start..].windows(JPG_EOI.len()).position(|w| w == JPG_EOI) {
+        if let Some(eoi_rel) = buf[jpg_start..].windows(JPG_EOI.len()).rposition(|w| w == JPG_EOI) {
             let jpg_end = jpg_start + eoi_rel + JPG_EOI.len();
             let jpg_data = &buf[jpg_start..jpg_end];
-            let _ = std::fs::create_dir_all(cache_dir);
-            if std::fs::write(&cached_jpg, jpg_data).is_ok() {
+            if write_file_atomic(&cached_jpg, jpg_data).is_ok() {
                 return Some(cached_jpg);
             }
         }
@@ -553,7 +599,10 @@ pub fn extract_pkg_entry<R: Read + Seek>(
         .seek(SeekFrom::Start(start_pos))
         .map_err(|e| format!("Failed to seek to entry data: {e}"))?;
 
-    let tmp_path = out_path.with_extension(format!("part.{}", std::process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PKG_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PKG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = out_path.with_extension(format!("part.{}.{seq}", std::process::id()));
     let copy_res = (|| -> Result<(), String> {
         let mut out_file = File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp extracted file {}: {e}", tmp_path.display()))?;
@@ -567,7 +616,7 @@ pub fn extract_pkg_entry<R: Read + Seek>(
             ));
         }
         drop(out_file);
-        std::fs::rename(&tmp_path, out_path)
+        replace_file_atomic(&tmp_path, out_path)
             .map_err(|e| format!("Failed to finalize extracted file {}: {e}", out_path.display()))
     })();
 

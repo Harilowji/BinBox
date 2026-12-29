@@ -11,7 +11,7 @@ import type { CommandItem } from "./palette/commands";
 import { Titlebar, type WorkspaceTab } from "./titlebar/Titlebar";
 import { Dock, type DockItem } from "./dock/Dock";
 import { Folder, Globe, MonitorCog, Settings, Sparkles, Terminal } from "lucide-react";
-import { setSurfaceBlocker } from "./web/surfaceVisibility";
+import { setSurfaceBlocker, shellFloatRef } from "./web/surfaceVisibility";
 import { BackgroundLayer } from "./components/BackgroundLayer";
 import { useBackgroundStore } from "./store/settings";
 import { safeListen, safeSubscribe } from "./utils/safeListen";
@@ -43,6 +43,13 @@ export default function App() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [windowBlurred, setWindowBlurred] = useState(
+    () => typeof document !== "undefined" && (document.hidden || !document.hasFocus()),
+  );
+  const paletteOpenRef = useRef(paletteOpen);
+  paletteOpenRef.current = paletteOpen;
+  const settingsOpenRef = useRef(settingsOpen);
+  settingsOpenRef.current = settingsOpen;
   const backgroundMode = useBackgroundStore((s) => s.background.mode);
   const [navKeyboardReveal, setNavKeyboardReveal] = useState(false);
   const fullscreenState = useRef(false);
@@ -68,13 +75,39 @@ export default function App() {
     }
     panelFocusFrameRef.current = window.requestAnimationFrame(() => {
       panelFocusFrameRef.current = null;
-      const key = useSessions.getState().focused;
+      const state = useSessions.getState();
+      const key = state.focused;
       if (!key) return;
+      const panelData = state.panels.find((p) => p.key === key);
+      if (panelData?.type !== "web" && "__TAURI_INTERNALS__" in window) {
+        try {
+          void getCurrentWindow().setFocus().catch(() => {});
+        } catch {}
+      }
       const panel = document.querySelector<HTMLElement>(`[data-panel-key="${key}"]`);
       if (!panel || panel.classList.contains("hidden")) return;
       const terminalInput = panel.querySelector<HTMLElement>(".xterm-helper-textarea");
       (terminalInput ?? panel).focus({ preventScroll: true });
     });
+  }, []);
+
+  const blurActiveIfTerminal = useCallback(() => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active.classList.contains("xterm-helper-textarea")) {
+      active.blur();
+    }
+  }, []);
+
+  useEffect(() => {
+    const syncBlur = () => setWindowBlurred(document.hidden || !document.hasFocus());
+    window.addEventListener("focus", syncBlur);
+    window.addEventListener("blur", syncBlur);
+    document.addEventListener("visibilitychange", syncBlur);
+    return () => {
+      window.removeEventListener("focus", syncBlur);
+      window.removeEventListener("blur", syncBlur);
+      document.removeEventListener("visibilitychange", syncBlur);
+    };
   }, []);
 
   useEffect(() => () => {
@@ -161,8 +194,11 @@ export default function App() {
 
   // CSS controls the webview only; the actual Acrylic/Mica surface belongs to Windows.
   useEffect(() => {
-    invoke("app_window_set_vibrancy", { enabled: opts.windowVibrancy !== false }).catch(() => {});
-  }, [opts.windowVibrancy]);
+    invoke("app_window_set_vibrancy", {
+      enabled: opts.windowVibrancy !== false,
+      dark: opts.dark,
+    }).catch(() => {});
+  }, [opts.windowVibrancy, opts.dark]);
 
   // Khởi động: kiểm tra boot hook đo đạc trước, nếu không có thì nạp state đã lưu.
   // `setHydrated` phải chạy ở **mọi** nhánh — `Tiles` không dựng panel nào trước đó,
@@ -196,10 +232,12 @@ export default function App() {
       return;
     }
 
+    let cancelled = false;
     Promise.all([
       invoke<number>("boot_panels").catch(() => 1),
       invoke<string | null>("boot_preview").catch(() => null),
     ]).then(([bootPanels, bootPreview]) => {
+      if (cancelled) return;
       if (bootPanels > 1) {
         for (let i = 1; i < bootPanels; i++) split(i % 2 === 1 ? "row" : "col");
         setHydrated();
@@ -221,6 +259,7 @@ export default function App() {
         background_settings?: any;
       } | null>("storage_load_state")
         .then((saved) => {
+          if (cancelled) return;
           if (saved) {
             if (saved.background_settings) {
               useBackgroundStore.getState().restoreBackground(saved.background_settings);
@@ -265,6 +304,7 @@ export default function App() {
         })
         .catch(() => {})
         .finally(() => {
+          if (cancelled) return;
           setHydrated();
           // Settings từng là một panel trong tile — state cũ lưu từ trước có thể còn giữ
           // một cái. Giờ nó là popup, nên dọn nốt panel loại đó ra khỏi workspace đang mở.
@@ -272,6 +312,9 @@ export default function App() {
           s.panels.filter((p) => p.type === "settings").forEach((p) => s.remove(p.key));
         });
     });
+    return () => {
+      cancelled = true;
+    };
   }, [split, openPreview, restore, setOpts, setHydrated]);
 
   // Tự động lưu trạng thái khi layout, workspaces hoặc cài đặt thay đổi (debounce 500ms).
@@ -433,7 +476,23 @@ export default function App() {
         e.key === "F1"
       ) {
         e.preventDefault();
+        e.stopPropagation();
+        if (settingsOpenRef.current) setSettingsOpen(false);
         setPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      // Ctrl+, — quy ước mở cài đặt của gần như mọi editor (mutually exclusive với palette).
+      if (e.ctrlKey && !e.shiftKey && !e.altKey && e.key === ",") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (paletteOpenRef.current) setPaletteOpen(false);
+        setSettingsOpen((prev) => !prev);
+        return;
+      }
+
+      // Không cho phím tắt layout/workspace chạy xuyên qua modal đang mở.
+      if (paletteOpenRef.current || settingsOpenRef.current) {
         return;
       }
 
@@ -448,7 +507,10 @@ export default function App() {
         if (step) {
           e.preventDefault();
           e.stopPropagation();
+          blurActiveIfTerminal();
           cycleWorkspace(step);
+          revealWorkspaceNav();
+          focusSelectedPanelInput();
           return;
         }
         // Ctrl+Tab sang panel kế tiếp. `stopPropagation` bắt buộc: chỉ `preventDefault`
@@ -478,6 +540,7 @@ export default function App() {
         if (e.code === "KeyT" || e.code === "KeyW") {
           e.preventDefault();
           e.stopPropagation();
+          blurActiveIfTerminal();
           const s = useSessions.getState();
           if (e.code === "KeyT") {
             addWorkspace(
@@ -488,6 +551,7 @@ export default function App() {
             s.removeWorkspace(s.activeWorkspaceId);
           }
           revealWorkspaceNav();
+          focusSelectedPanelInput();
           return;
         }
 
@@ -498,8 +562,10 @@ export default function App() {
           const s = useSessions.getState();
           const target = s.workspaces[Number(m[1]) - 1];
           if (target) {
+            blurActiveIfTerminal();
             s.switchWorkspace(target.id);
             revealWorkspaceNav();
+            focusSelectedPanelInput();
           }
           return;
         }
@@ -525,13 +591,6 @@ export default function App() {
         }
       }
 
-      // Ctrl+, — quy ước mở cài đặt của gần như mọi editor.
-      if (e.ctrlKey && !e.shiftKey && e.key === ",") {
-        e.preventDefault();
-        openSettings();
-        return;
-      }
-
       // Ctrl+T / Ctrl+W kiểu tab trình duyệt. `stopPropagation` là bắt buộc chứ không thừa:
       // chỉ `preventDefault` thì sự kiện vẫn xuống tới textarea của xterm và shell vẫn nhận
       // Ctrl+W như lệnh xoá lùi một từ — đóng block xong lại mất luôn một từ đang gõ.
@@ -545,10 +604,15 @@ export default function App() {
         if (c === "t" || c === "w") {
           e.preventDefault();
           e.stopPropagation();
-          if (c === "t") createPanel({ type: "terminal" });
-          else {
+          if (c === "t") {
+            createPanel({ type: "terminal" });
+            focusSelectedPanelInput();
+          } else {
             const cur = useSessions.getState().focused;
-            if (cur) remove(cur);
+            if (cur) {
+              remove(cur);
+              focusSelectedPanelInput();
+            }
           }
           return;
         }
@@ -585,16 +649,20 @@ export default function App() {
         e.preventDefault();
         e.stopPropagation();
         duplicate();
+        focusSelectedPanelInput();
       } else if (e.code === "KeyW") {
         e.preventDefault();
         e.stopPropagation();
         const cur = useSessions.getState().focused;
-        if (cur) remove(cur);
+        if (cur) {
+          remove(cur);
+          focusSelectedPanelInput();
+        }
       }
     };
     window.addEventListener("keydown", onKey, { capture: true });
     return () => window.removeEventListener("keydown", onKey, { capture: true });
-  }, [remove, move, snapPanel, stepTermOpacity, duplicate, openSettings, createPanel, cycleWorkspace, addWorkspace, toggleFullscreen, focusSelectedPanelInput, revealWorkspaceNav]);
+  }, [remove, move, snapPanel, stepTermOpacity, duplicate, openSettings, createPanel, cycleWorkspace, addWorkspace, toggleFullscreen, focusSelectedPanelInput, revealWorkspaceNav, blurActiveIfTerminal]);
 
   const commands: CommandItem[] = useMemo(
     () => [
@@ -635,6 +703,7 @@ export default function App() {
         shortcut: "Ctrl+Tab",
         action: () => {
           move(1);
+          focusSelectedPanelInput();
         },
       },
       {
@@ -643,6 +712,7 @@ export default function App() {
         category: "Widget",
         action: () => {
           createPanel({ type: "explorer" });
+          focusSelectedPanelInput();
         },
       },
       {
@@ -651,13 +721,17 @@ export default function App() {
         category: "Widget",
         action: () => {
           createPanel({ type: "web" });
+          focusSelectedPanelInput();
         },
       },
       {
         id: "open_system",
         title: "Open system information",
         category: "Widget",
-        action: openSystem,
+        action: () => {
+          openSystem();
+          focusSelectedPanelInput();
+        },
       },
       {
         id: "open_terminal",
@@ -665,6 +739,7 @@ export default function App() {
         category: "Widget",
         action: () => {
           createPanel({ type: "terminal" });
+          focusSelectedPanelInput();
         },
       },
       {
@@ -673,6 +748,7 @@ export default function App() {
         category: "Widget",
         action: () => {
           createPanel({ type: "ai" });
+          focusSelectedPanelInput();
         },
       },
       {
@@ -922,9 +998,11 @@ export default function App() {
         // tự-ẩn-rê-chuột-hiện-lại cho titlebar/dock bất kể cài đặt thường, chứ không
         // `display: none` khiến chúng biến mất hẳn không cách nào gọi lại.
         ((opts.dockAutoHide || isFullscreen) && tree ? " dock-auto" : "") +
+        (opts.dockAntiOcclusion !== false ? " dock-anti-occlusion" : "") +
         ((opts.navAutoHide || isFullscreen) && tree ? " nav-auto" : "") +
         (navKeyboardReveal ? " nav-keyboard-reveal" : "") +
         (opts.blurEffects === false ? " effects-off" : "") +
+        (windowBlurred ? " window-blurred" : "") +
         // Bề mặt phẳng là một lớp override cuối `App.css`, không phải một bộ CSS thứ hai:
         // nó chỉ tắt blur, bóng và độ trong, còn hình khối vẫn của bản gốc.
         (opts.surfaceStyle === "flat" ? " surface-flat" : "") +
@@ -967,7 +1045,7 @@ export default function App() {
 
       {/* Nói thẳng khi màu đang chạy dự phòng, thay vì để người dùng đoán vì sao xấu. */}
       {source === "fallback" && opts.colorSource === "wallpaper" && (
-        <div className="notice">Couldn't read the wallpaper — using fallback colors</div>
+        <div className="notice" ref={shellFloatRef}>Couldn't read the wallpaper — using fallback colors</div>
       )}
     </div>
   );

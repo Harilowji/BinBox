@@ -12,8 +12,10 @@ fn main() {
         }
         let gnu_res = out.join("libresource.a");
         if gnu_res.exists() {
-            // GNU ld drops unreferenced archive members unless wrapped in --whole-archive,
-            // which otherwise leaves Windows unit test binaries without the ComCtl v6 manifest.
+            // Expose OUT_DIR so `#[cfg(test)]` in `src/lib.rs` can link `resource` with
+            // `+whole-archive` for unit tests without duplicating `.rsrc` on `bin "app"`,
+            // and keep `rustc-link-arg-tests` for integration test binaries (`tests/*.rs`).
+            println!("cargo:rustc-link-search=native={}", out.display());
             println!("cargo:rustc-link-arg-tests=-Wl,--whole-archive");
             println!("cargo:rustc-link-arg-tests={}", gnu_res.display());
             println!("cargo:rustc-link-arg-tests=-Wl,--no-whole-archive");

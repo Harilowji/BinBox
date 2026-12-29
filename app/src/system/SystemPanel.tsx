@@ -94,15 +94,16 @@ export function SystemPanel({ panelKey, visible = true }: { panelKey: string; vi
      Panel ẩn thì đã dừng sẵn, nhưng "đang hiện" chưa đủ: cửa sổ nằm sau trình duyệt suốt
      buổi vẫn là mỗi giây một vòng IPC + đo hệ thống, cộng vòng lặp lấy mức âm thanh chạy
      theo từng khung hình. Không ai đọc được con số nào trong lúc đó. */
-  const [focused, setFocused] = useState(() => document.hasFocus());
+  const [focused, setFocused] = useState(() => !document.hidden && document.hasFocus());
   useEffect(() => {
-    const on = () => setFocused(true);
-    const off = () => setFocused(false);
-    window.addEventListener("focus", on);
-    window.addEventListener("blur", off);
+    const sync = () => setFocused(!document.hidden && document.hasFocus());
+    window.addEventListener("focus", sync);
+    window.addEventListener("blur", sync);
+    document.addEventListener("visibilitychange", sync);
     return () => {
-      window.removeEventListener("focus", on);
-      window.removeEventListener("blur", off);
+      window.removeEventListener("focus", sync);
+      window.removeEventListener("blur", sync);
+      document.removeEventListener("visibilitychange", sync);
     };
   }, []);
   const polling = visible && focused;
@@ -227,7 +228,12 @@ export function SystemPanel({ panelKey, visible = true }: { panelKey: string; vi
   if (live?.memoryTotal) push("Memory", `${mib(used)} / ${mib(live.memoryTotal)}`, ram);
 
   return (
-    <div ref={panelRef} className="panel system-panel terminal-panel" data-density={density}>
+    <div
+      ref={panelRef}
+      className="panel system-panel terminal-panel"
+      data-density={density}
+      data-polling={polling ? "true" : "false"}
+    >
       <PanelHeader
         panelKey={panelKey}
         kind="system"

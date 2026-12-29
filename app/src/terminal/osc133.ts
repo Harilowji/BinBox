@@ -27,15 +27,19 @@ export class Osc133Tracker {
   private onBlocksChange?: (blocks: CommandBlock[]) => void;
   /** Báo lệnh đang chạy (hoặc `null` khi shell rảnh) — thanh tiêu đề dùng để hiện tên app. */
   private onRunningChange?: (cmd: string | null) => void;
+  /** Gọi khi shell sẵn sàng nhận lệnh mới (OSC 133;B). */
+  private onPromptReady?: () => void;
 
   constructor(
     term: Terminal,
     onBlocksChange?: (blocks: CommandBlock[]) => void,
     onRunningChange?: (cmd: string | null) => void,
+    onPromptReady?: () => void,
   ) {
     this.term = term;
     this.onBlocksChange = onBlocksChange;
     this.onRunningChange = onRunningChange;
+    this.onPromptReady = onPromptReady;
     this.register();
   }
 
@@ -59,6 +63,7 @@ export class Osc133Tracker {
     this.oscDisposable = null;
     this.onBlocksChange = undefined;
     this.onRunningChange = undefined;
+    this.onPromptReady = undefined;
   }
 
   public handleOsc133(data: string) {
@@ -92,6 +97,7 @@ export class Osc133Tracker {
           this.currentBlock.commandLine = currentY;
           this.currentBlock.outputStartLine = currentY + 1;
         }
+        this.onPromptReady?.();
         break;
       }
 
@@ -120,12 +126,13 @@ export class Osc133Tracker {
 
       case "D": {
         // Command Finished (D[;exit_code])
-        const exitCode = parts.length > 1 && parts[1] !== "" ? parseInt(parts[1], 10) : 0;
+        const parsedCode = parts.length > 1 && parts[1] !== "" ? parseInt(parts[1], 10) : 0;
+        const normalizedCode = Number.isNaN(parsedCode) ? 0 : parsedCode;
         if (this.currentBlock) {
           this.currentBlock.endLine = currentY;
           this.currentBlock.endTime = Date.now();
-          this.currentBlock.exitCode = isNaN(exitCode) ? 0 : exitCode;
-          this.currentBlock.status = exitCode === 0 ? "success" : "error";
+          this.currentBlock.exitCode = normalizedCode;
+          this.currentBlock.status = normalizedCode === 0 ? "success" : "error";
 
           const completed = this.currentBlock as CommandBlock;
           this.blocks.push(completed);
@@ -149,11 +156,11 @@ export class Osc133Tracker {
   }
 
   public jumpToPreviousCommand(): void {
-    const currentY = this.term.buffer.active.cursorY + this.term.buffer.active.baseY;
-    // Tìm block có promptLine < currentY
+    const viewY = this.term.buffer.active.viewportY;
+    // Tìm block có promptLine < viewportY hiện tại (không dùng cursorY+baseY vốn luôn ở đáy)
     for (let i = this.blocks.length - 1; i >= 0; i--) {
       const b = this.blocks[i];
-      if (b.promptLine < currentY) {
+      if (b.promptLine < viewY) {
         this.term.scrollToLine(b.promptLine);
         return;
       }
@@ -164,11 +171,11 @@ export class Osc133Tracker {
   }
 
   public jumpToNextCommand(): void {
-    const currentY = this.term.buffer.active.cursorY + this.term.buffer.active.baseY;
-    // Tìm block có promptLine > currentY
+    const viewY = this.term.buffer.active.viewportY;
+    // Tìm block có promptLine > viewportY hiện tại
     for (let i = 0; i < this.blocks.length; i++) {
       const b = this.blocks[i];
-      if (b.promptLine > currentY) {
+      if (b.promptLine > viewY) {
         this.term.scrollToLine(b.promptLine);
         return;
       }

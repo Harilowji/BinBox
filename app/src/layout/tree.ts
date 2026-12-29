@@ -19,7 +19,8 @@ export const MIN_RATIO = 0.12;
 
 export const leaf = (key: string): Node => ({ kind: "leaf", key });
 
-const clampRatio = (r: number) => Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, r));
+const clampRatio = (r: number) =>
+  Number.isFinite(r) ? Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, r)) : 0.5;
 
 /** Duyệt trái→phải. Dùng cho Tab/Shift-Tab và cho bài kiểm. */
 export function leaves(n: Node | null): string[] {

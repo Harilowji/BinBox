@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowUp, Copy } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { usePty } from "./usePty";
 import { useSessions } from "../store/sessions";
@@ -150,7 +151,7 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
         {
           id: "select-all",
           label: "Select all",
-          shortcut: "Ctrl+A",
+          shortcut: "Ctrl+Shift+A",
           onClick: () => {
             t?.selectAll();
           },
@@ -158,7 +159,7 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
         {
           id: "clear",
           label: "Clear terminal",
-          shortcut: "Ctrl+L",
+          shortcut: "Ctrl+Shift+L",
           sep: true,
           onClick: () => {
             t?.clear();
@@ -261,16 +262,26 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
 
   // Fallback bắt phím tắt cấp cửa sổ khi terminal panel đang được focus nhưng xterm-helper-textarea bị trượt focus
   useEffect(() => {
+    if (visible === false) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const activePanelKey = useSessions.getState().focused;
-      if (panelKey && activePanelKey && activePanelKey !== panelKey) return;
+      if (!panelKey || activePanelKey !== panelKey) return;
+
+      // Tuyệt đối không cướp phím/focus khi modal, palette hay menu đang mở.
+      if (document.querySelector('[role="dialog"], [role="menu"], .head-menu')) {
+        return;
+      }
 
       const activeEl = document.activeElement;
       if (
         activeEl &&
         (activeEl.tagName === "INPUT" ||
+          activeEl.tagName === "BUTTON" ||
+          activeEl.tagName === "SELECT" ||
+          activeEl.tagName === "A" ||
           (activeEl.tagName === "TEXTAREA" && !activeEl.classList.contains("xterm-helper-textarea")) ||
-          activeEl.getAttribute("contenteditable") === "true")
+          activeEl.getAttribute("contenteditable") === "true" ||
+          activeEl.matches('[role="tab"], [role="menuitem"], [role="option"]'))
       ) {
         return;
       }
@@ -347,8 +358,8 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
         }
       }
 
-      // Ctrl+A / Ctrl+Shift+A
-      if (e.ctrlKey && !e.altKey && isKey("a", 65)) {
+      // Ctrl+Shift+A: Chọn tất cả (nhường Ctrl+A thường cho readline/vim/tmux)
+      if (e.ctrlKey && e.shiftKey && !e.altKey && isKey("a", 65)) {
         e.preventDefault();
         e.stopPropagation();
         term.current?.selectAll();
@@ -368,8 +379,8 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
         }
       }
 
-      // Ctrl+L
-      if (e.ctrlKey && !e.altKey && !e.shiftKey && isKey("l", 76)) {
+      // Ctrl+Shift+L: Xóa scrollback terminal (nhường Ctrl+L thường cho shell redraw)
+      if (e.ctrlKey && e.shiftKey && !e.altKey && isKey("l", 76)) {
         e.preventDefault();
         e.stopPropagation();
         term.current?.clear();
@@ -385,7 +396,7 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [panelKey, term, sendBytes]);
+  }, [panelKey, term, sendBytes, visible]);
 
   const actions: HeadAction[] =
     blocks.length > 0
@@ -393,26 +404,19 @@ export const TerminalPanel = memo(function TerminalPanel({ panelKey, shell, cwd,
           {
             id: "prev",
             label: "Jump to previous command (Ctrl+↑)",
-            // Không `inline`: ba thao tác này có phím tắt, để chúng thành ba nút nữa trên
-            // thanh là biến thanh tiêu đề thành hàng biểu tượng. Chúng nằm trong menu `⋯`.
-            icon: <path d="M12 19V5M5 12l7-7 7 7" />,
+            icon: <ArrowUp size={12} />,
             onClick: jumpPrev,
           },
           {
             id: "next",
             label: "Jump to next command (Ctrl+↓)",
-            icon: <path d="M12 5v14M19 12l-7 7-7-7" />,
+            icon: <ArrowDown size={12} />,
             onClick: jumpNext,
           },
           {
             id: "copy",
             label: "Copy latest command output",
-            icon: (
-              <>
-                <rect x="9" y="9" width="13" height="13" rx="2" />
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-              </>
-            ),
+            icon: <Copy size={12} />,
             onClick: copyLastOutput,
           },
         ]

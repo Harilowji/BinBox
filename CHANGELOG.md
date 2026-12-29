@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-29
+
+> Local AI Rust streaming proxy (LM Studio / Ollama), -86.8% WebView2 idle RAM & 0% idle CPU optimization, WebView2 Z-order/focus/Titlebar fixes, and 2K WCAG UX/UI upgrade (8/8 Visual QA PASS).
+
+### Added
+- **Rust Loopback AI Proxy (`ai_proxy.rs`)**: Zero-dependency loopback-only HTTP/1.1 streaming client for LM Studio / Ollama / vLLM, bypassing WebView2 CORS preflight errors, preferring IPv4 `127.0.0.1`, streaming SSE tokens via Tauri `Channel` with instant cancellation, `temperature` & `reasoning_effort` controls, `<think>` block filtering, `lastFocusedTerminalKey` targeting for **Run in Terminal**, and safe overwrite-confirming **Save to File** (blocking UNC/ADS paths).
+- **Regression Guards**: Expanded `check-memory.mjs`, `check-palette-ai.mjs`, and Rust integration tests (`core_tests.rs`) covering local AI endpoint normalization, path-write guards, WebView2 memory targets, and idle loop stops.
+
+### Changed
+- **RAM / CPU / GPU Efficiency**: Applied `COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW` to both `main` and `browser-*` overlays on blur/minimize (-86.8% WebView2 Working Set, 0.00% idle CPU); replaced 4 Hz audio polling with `Condvar` zero-wakeup gating; switched `NativeBrowserSurface` & `AsciiAudioWave` to demand-driven self-stopping `rAF`; removed 1 Hz `pty_alive` polling via EOF channel framing; capped Explorer thumbnails (512 KB), AI history (100 messages), and editor line gutters (5,000 lines).
+- **2K UX/UI Polish**: Upgraded Dark & Light contrast to WCAG >= 4.5:1, synced native `color-scheme` scrollbars, added roving keyboard navigation & squeeze-proof Titlebar grid, responsive `@container` vertical layout for `sysfetch` ASCII logo, keyboard shortcut hints on `HeroGlassDashboard`, and unified Lucide icons.
+
+### Fixed
+- **WebView2 Z-Order, Focus & Viewport Clipping**: Added ref-counted `acquireSurfaceBlocker` across `CommandPalette` (including exit animation), `SettingsModal`, `ContextMenu`, `PanelHeader` menus, and panel drag; fixed `CommandPalette` autofocus race (`[isOpen, mounted]`); fixed Titlebar push-offscreen scrolling via `overflow: clip`; fixed React 19 StrictMode dropped AI stream chunks; stripped Windows UTF-8 BOM in `PreviewPanel` and preserved CRLF line endings; fixed `TerminalPanel` shortcut hijacking (`Ctrl+Shift+A/L`), OSC 133 jump target, and GNU `cargo test` `.rsrc` manifest linking.
+
 ## [0.2.6] - 2026-12-04
 
 > Native "Restart to update" workflow and `agy-clipboard-paster` (`Alt+V` -> `[#image-N] `) terminal image paste support.

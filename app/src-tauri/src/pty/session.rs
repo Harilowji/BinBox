@@ -13,12 +13,15 @@ pub type SessionId = u32;
 /// Tăng lên 64 để hỗ trợ lượng stream lớn mượt mà không gây nghẽn UI, nhưng vẫn chặn phình RAM.
 const MAX_IN_FLIGHT: usize = 64;
 
-/// Hạn chờ ACK giảm xuống 150ms để không bao giờ treo khựng terminal nếu frontend trễ ACK.
-const ACK_TIMEOUT: Duration = Duration::from_millis(150);
+/// Hạn chờ ACK 450ms để vừa không treo terminal vừa tránh bị WebView2 throttle khi thu nhỏ
+/// vượt qua backpressure mỗi 150ms.
+const ACK_TIMEOUT: Duration = Duration::from_millis(450);
 
 const READ_BUF: usize = 1 << 16;
 /// Số chunk tối đa giữa thread đọc ConPTY và thread gom/gửi IPC.
 const PIPE_QUEUE_CAP: usize = 32;
+/// Giới hạn hàng đợi stdin để tiến trình con bị treo không làm phình bộ nhớ.
+const WRITE_QUEUE_CAP: usize = 64;
 /// Số nhịp flush liên tiếp giữ lại tail UTF-8 dang dở trước khi xả (tránh kẹt byte nhị phân lẻ).
 const MAX_STALE_UTF8_TICKS: u8 = 2;
 
@@ -330,8 +333,9 @@ impl Flow {
                 return false;
             }
             if timeout.timed_out() {
-                // Thoát nghẽn dây chuyền: giải tỏa một nửa hạn mức nếu webview bận GC/render
-                st.in_flight = MAX_IN_FLIGHT / 2;
+                // Thoát nghẽn dây chuyền từng bước (1 slot) thay vì xả nửa cửa sổ, tránh bơm
+                // hàng MB vào IPC buffer khi cửa sổ bị thu nhỏ (Chromium throttle timer 1s).
+                st.in_flight = st.in_flight.saturating_sub(1);
                 break;
             }
         }
@@ -357,7 +361,7 @@ impl Flow {
 
 pub struct PtySession {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    tx_write: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
+    tx_write: Arc<Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     job: Arc<Mutex<Option<ProcessJob>>>,
     flow: Arc<Flow>,
@@ -681,8 +685,8 @@ impl PtySession {
 
         // ── Luồng ghi stdin bất đồng bộ (Dedicated Background Writer Thread) ───
         // Tránh deadlock và không chặn luồng UI / IPC: dữ liệu ghi từ frontend được
-        // đẩy vào mpsc channel và ghi tuần tự vào ConPTY pipe ở background.
-        let (tx_write, rx_write) = std::sync::mpsc::channel::<Vec<u8>>();
+        // đẩy vào sync_channel có trần dung lượng và ghi tuần tự vào ConPTY pipe ở background.
+        let (tx_write, rx_write) = std::sync::mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE_CAP);
         let write_alive = alive.clone();
         std::thread::spawn(move || {
             while let Ok(data) = rx_write.recv() {
@@ -694,6 +698,10 @@ impl PtySession {
                 }
             }
         });
+
+        let child = Arc::new(Mutex::new(Some(child)));
+        let job = Arc::new(Mutex::new(job));
+        let tx_write = Arc::new(Mutex::new(Some(tx_write)));
 
         // ── Pipeline đọc -> gom/giải mã biên UTF-8 -> gửi IPC (Strict FIFO) ──
         // Chỉ có MỘT luồng duy nhất gọi `ch.send(...)`, loại bỏ hoàn toàn lỗi đảo thứ tự
@@ -726,6 +734,9 @@ impl PtySession {
             let ch = on_data;
             let alive = alive.clone();
             let flow = flow.clone();
+            let tx_write_eof = Arc::clone(&tx_write);
+            let child_eof = Arc::clone(&child);
+            let job_eof = Arc::clone(&job);
             let flush_dur = Duration::from_millis(flush_ms.max(1));
             std::thread::spawn(move || {
                 use std::sync::mpsc::RecvTimeoutError;
@@ -794,14 +805,20 @@ impl PtySession {
                 }
                 alive.store(false, Ordering::Release);
                 flow.close();
+                // Gửi frame 0-byte báo EOF tức thì cho frontend (thay thế vòng polling pty_alive 1Hz).
+                let _ = ch.send(InvokeResponseBody::Raw(Vec::new()));
+                // Giải phóng ngay writer/child/Job handle khi shell tự thoát (`exit`), không đợi đóng panel.
+                let _ = tx_write_eof.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(mut exited_child) = child_eof.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = exited_child.try_wait();
+                }
+                let _ = job_eof.lock().unwrap_or_else(|e| e.into_inner()).take();
             });
         }
 
-        let child = Arc::new(Mutex::new(Some(child)));
-        let job = Arc::new(Mutex::new(job));
         Ok(PtySession {
             master: Mutex::new(Some(pair.master)),
-            tx_write: Mutex::new(Some(tx_write)),
+            tx_write,
             child,
             job,
             flow,
@@ -809,13 +826,13 @@ impl PtySession {
         })
     }
 
-    /// Gửi dữ liệu tới stdin của tiến trình con thông qua kênh không chặn (non-blocking).
+    /// Gửi dữ liệu tới stdin của tiến trình con thông qua kênh có giới hạn (tránh phình RAM khi child treo).
     pub fn write(&self, data: &[u8]) -> Result<()> {
         let tx = self.tx_write.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(tx) = tx else {
             return Err(anyhow!("pty session is closed"));
         };
-        tx.send(data.to_vec()).map_err(|e| anyhow!("{e}"))
+        tx.try_send(data.to_vec()).map_err(|e| anyhow!("{e}"))
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {

@@ -84,9 +84,12 @@ impl WatcherManager {
         }
 
         if let Some(ref mut watcher) = inner.watcher {
-            watcher
-                .watch(&p, RecursiveMode::NonRecursive)
-                .map_err(|e| e.to_string())?;
+            if let Err(e) = watcher.watch(&p, RecursiveMode::NonRecursive) {
+                if inner.watched_paths.is_empty() {
+                    inner.watcher = None;
+                }
+                return Err(e.to_string());
+            }
             inner.watched_paths.insert(p, 1);
         }
         Ok(())
