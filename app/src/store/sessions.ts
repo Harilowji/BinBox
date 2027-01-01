@@ -15,7 +15,8 @@ import {
   type RootPosition,
 } from "../layout/tree";
 import { dropZoneFor, hitTest, rootZoneFor } from "../layout/geometry";
-import { getSnapshot } from "../layout/snapshot";
+import { getSnapshot, restoreWorkspaces } from "../layout/snapshot";
+import { confirmDiscard } from "../preview/dirty";
 import { useThemeStore } from "../theme/useTheme";
 
 /**
@@ -138,7 +139,8 @@ type SessionStore = {
   renameWorkspace: (id: string, name: string) => void;
 };
 
-let seq = 0;
+// A large persisted numeric suffix must not stop ++seq from advancing.
+let seq = 0n;
 const nextKey = () => `p${++seq}`;
 
 const first = nextKey();
@@ -164,6 +166,16 @@ const resolveLastTermKey = (panels: Panel[], focused: string | null, prev?: stri
   return panels.find((p) => isTerminalPanel(p))?.key ?? null;
 };
 
+function movedPanel(s: SessionStore, tree: Node, focused: string) {
+  if (tree === s.tree) return s;
+  return {
+    tree,
+    focused,
+    lastFocusedTerminalKey: resolveLastTermKey(s.panels, focused, s.lastFocusedTerminalKey),
+    workspaces: s.workspaces.map((w) => w.id === s.activeWorkspaceId ? { ...w, tree, focused } : w),
+  };
+}
+
 export const useSessions = create<SessionStore>((set, get) => ({
   panels: [{ key: first, type: "terminal" }],
   tree: leaf(first),
@@ -177,93 +189,52 @@ export const useSessions = create<SessionStore>((set, get) => ({
   setHydrated: () => set({ hydrated: true }),
 
   restore: (tree, panels, focused, savedWorkspaces, activeWsId) => {
-    // Cập nhật seq cao hơn các key hiện có để tránh trùng lặp
-    const scanPanels = (pList: Panel[]) => {
-      pList.forEach((p) => {
+    const workspaces = restoreWorkspaces(savedWorkspaces, {
+      id: defaultWsId, name: "Workspace 1", tree, panels, focused,
+    });
+    const current = workspaces.find((w) => w.id === activeWsId) ?? workspaces[0];
+    if (!current) return;
+    for (const ws of workspaces) {
+      for (const p of ws.panels) {
         const match = p.key.match(/^p(\d+)$/);
-        if (match) {
-          const num = parseInt(match[1], 10);
-          if (!isNaN(num) && num > seq) seq = num;
-        }
-      });
-    };
-
-    scanPanels(panels);
-    if (savedWorkspaces) {
-      savedWorkspaces.forEach((w) => scanPanels(w.panels));
+        if (match && BigInt(match[1]) > seq) seq = BigInt(match[1]);
+      }
     }
-
-    if (savedWorkspaces && savedWorkspaces.length > 0) {
-      const activeId = activeWsId && savedWorkspaces.some((w) => w.id === activeWsId)
-        ? activeWsId
-        : savedWorkspaces[0].id;
-      const curWs = savedWorkspaces.find((w) => w.id === activeId) || savedWorkspaces[0];
-      set({
-        workspaces: savedWorkspaces,
-        activeWorkspaceId: activeId,
-        tree: curWs.tree,
-        panels: curWs.panels,
-        focused: curWs.focused,
-        lastFocusedTerminalKey: resolveLastTermKey(curWs.panels, curWs.focused),
-      });
-    } else {
-      set({
-        tree,
-        panels,
-        focused,
-        lastFocusedTerminalKey: resolveLastTermKey(panels, focused),
-        workspaces: [
-          {
-            id: defaultWsId,
-            name: "Workspace 1",
-            tree,
-            panels,
-            focused,
-          },
-        ],
-        activeWorkspaceId: defaultWsId,
-      });
-    }
+    set({
+      workspaces,
+      activeWorkspaceId: current.id,
+      tree: current.tree,
+      panels: current.panels,
+      focused: current.focused,
+      lastFocusedTerminalKey: resolveLastTermKey(current.panels, current.focused),
+      drag: null,
+    });
   },
 
   createPanel: (p) => {
-    const { tree } = get();
+    const { tree, focused, split } = get();
+    if (tree) return split(autoDir(tree, focused), p)!;
     const key = nextKey();
     const panelType = p?.type ?? (p?.path ? "preview" : "terminal");
-    const newPanel: Panel = { key, type: panelType, ...p };
-
-    if (!tree) {
-      const newTree = leaf(key);
-      set((s) => {
-        const nextWorkspaces = s.workspaces.map((w) =>
-          w.id === s.activeWorkspaceId
-            ? { ...w, tree: newTree, panels: [newPanel], focused: key }
-            : w,
-        );
-        return {
-          tree: newTree,
-          panels: [newPanel],
-          focused: key,
-          lastFocusedTerminalKey: isTerminalPanel(newPanel) ? key : null,
-          workspaces: nextWorkspaces,
-        };
-      });
-      return key;
-    }
-
-    // `key` ở trên chỉ dùng cho nhánh cây rỗng; nhánh này để `split` tự cấp khoá và trả về
-    // đúng khoá đó. Bản cũ trả `key` cũ — một khoá không hề tồn tại trong store.
-    return get().split(autoDir(tree, get().focused), p) ?? key;
+    const panels = [{ ...p, key, type: panelType }];
+    const next = { tree: leaf(key), panels, focused: key };
+    set((s) => ({
+      ...next,
+      lastFocusedTerminalKey: isTerminalPanel(panels[0]) ? key : null,
+      workspaces: s.workspaces.map((w) => w.id === s.activeWorkspaceId ? { ...w, ...next } : w),
+    }));
+    return key;
   },
 
   split: (dir, p, targetKey) => {
     const { tree, focused, activeWorkspaceId, workspaces } = get();
-    const target = targetKey ?? focused;
+    const target = targetKey ?? focused ?? leaves(tree)[0];
     if (!tree || !target) return null;
     const key = nextKey();
     const panelType = p?.type ?? (p?.path ? "preview" : "terminal");
-    const newPanel: Panel = { key, type: panelType, ...p };
+    const newPanel: Panel = { ...p, key, type: panelType };
     const nextTree = splitAt(tree, target, dir, key);
+    if (nextTree === tree) return null;
 
     set((s) => {
       const nextPanels = [...s.panels, newPanel];
@@ -340,6 +311,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
       if (!s.tree) return s;
       const previousLeaves = leaves(s.tree);
       const removedIndex = previousLeaves.indexOf(key);
+      if (removedIndex < 0 || !confirmDiscard([key])) return s;
       const tree = removeLeaf(s.tree, key);
       const rest = leaves(tree);
       const nextPanels = s.panels.filter((x) => x.key !== key);
@@ -356,6 +328,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
         panels: nextPanels,
         tree,
         focused: nextFocused,
+        drag: null,
         lastFocusedTerminalKey: resolveLastTermKey(nextPanels, nextFocused, s.lastFocusedTerminalKey),
         workspaces: nextWorkspaces,
       };
@@ -363,10 +336,12 @@ export const useSessions = create<SessionStore>((set, get) => ({
 
   focus: (key) =>
     set((s) => {
+      if (s.focused === key) return s;
+      const targetPanel = s.panels.find((p) => p.key === key);
+      if (!targetPanel) return s;
       const nextWorkspaces = s.workspaces.map((w) =>
         w.id === s.activeWorkspaceId ? { ...w, focused: key } : w,
       );
-      const targetPanel = s.panels.find((p) => p.key === key);
       return {
         focused: key,
         lastFocusedTerminalKey: isTerminalPanel(targetPanel) ? key : s.lastFocusedTerminalKey,
@@ -374,18 +349,11 @@ export const useSessions = create<SessionStore>((set, get) => ({
       };
     }),
 
-  move: (step) =>
-    set((s) => {
-      const nextFocused = s.focused ? nextLeaf(s.tree, s.focused, step) : s.focused;
-      const nextWorkspaces = s.workspaces.map((w) =>
-        w.id === s.activeWorkspaceId ? { ...w, focused: nextFocused } : w,
-      );
-      return {
-        focused: nextFocused,
-        lastFocusedTerminalKey: resolveLastTermKey(s.panels, nextFocused, s.lastFocusedTerminalKey),
-        workspaces: nextWorkspaces,
-      };
-    }),
+  move: (step) => {
+    const { tree, focused, focus } = get();
+    const next = nextLeaf(tree, focused ?? "", step);
+    if (next) focus(next);
+  },
 
   resize: (path, ratio) =>
     set((s) => {
@@ -401,44 +369,24 @@ export const useSessions = create<SessionStore>((set, get) => ({
   movePanel: (sourceKey, targetKey, position) =>
     set((s) => {
       if (!s.tree) return s;
-      const nextTree = moveLeafTo(s.tree, sourceKey, targetKey, position);
-      if (nextTree === s.tree) return s;
-      const nextWorkspaces = s.workspaces.map((w) =>
-        w.id === s.activeWorkspaceId
-          ? { ...w, tree: nextTree, focused: sourceKey }
-          : w,
-      );
-      return { tree: nextTree, focused: sourceKey, workspaces: nextWorkspaces };
+      return movedPanel(s, moveLeafTo(s.tree, sourceKey, targetKey, position), sourceKey);
     }),
 
   movePanelToRoot: (sourceKey, position) =>
     set((s) => {
       if (!s.tree) return s;
-      const nextTree = moveLeafToRoot(s.tree, sourceKey, position);
-      if (nextTree === s.tree) return s;
-      const nextWorkspaces = s.workspaces.map((w) =>
-        w.id === s.activeWorkspaceId
-          ? { ...w, tree: nextTree, focused: sourceKey }
-          : w,
-      );
-      return { tree: nextTree, focused: sourceKey, workspaces: nextWorkspaces };
+      return movedPanel(s, moveLeafToRoot(s.tree, sourceKey, position), sourceKey);
     }),
 
   snapPanel: (sourceKey, position) =>
     set((s) => {
       if (!s.tree) return s;
       // Khác kéo-thả ở mép (32%): snap là một nửa canvas như Windows.
-      const nextTree = moveLeafToRoot(s.tree, sourceKey, position, 0.5);
-      if (nextTree === s.tree) return s;
-      const nextWorkspaces = s.workspaces.map((w) =>
-        w.id === s.activeWorkspaceId
-          ? { ...w, tree: nextTree, focused: sourceKey }
-          : w,
-      );
-      return { tree: nextTree, focused: sourceKey, workspaces: nextWorkspaces };
+      return movedPanel(s, moveLeafToRoot(s.tree, sourceKey, position, 0.5), sourceKey);
     }),
 
   beginDrag: (key, clientX, clientY) => {
+    if (!get().panels.some((p) => p.key === key)) return;
     set({ drag: { key, x: 0, y: 0, target: null, zone: null, root: null } });
     get().updateDrag(clientX, clientY);
   },
@@ -476,8 +424,9 @@ export const useSessions = create<SessionStore>((set, get) => ({
 
   endDrag: (commit) => {
     const d = get().drag;
+    if (!d) return;
     set({ drag: null });
-    if (!d || !commit) return;
+    if (!commit) return;
     if (d.root) {
       get().movePanelToRoot(d.key, d.root);
     } else if (d.target && d.zone) {
@@ -500,6 +449,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
     set({
       workspaces: updated,
       activeWorkspaceId: id,
+      drag: null,
       tree: target.tree,
       panels: target.panels,
       focused: target.focused,
@@ -518,11 +468,15 @@ export const useSessions = create<SessionStore>((set, get) => ({
 
   addWorkspace: (name, initialPanel) => {
     const { workspaces, activeWorkspaceId, tree, panels, focused } = get();
-    const id = `ws_${Date.now()}`;
-    const wsName = name || `Workspace ${workspaces.length + 1}`;
+    let stamp = Date.now();
+    while (workspaces.some((w) => w.id === `ws_${stamp}`)) stamp++;
+    const id = `ws_${stamp}`;
+    let nextNum = 1;
+    while (workspaces.some((w) => w.name === `Workspace ${nextNum}`)) nextNum++;
+    const wsName = name || `Workspace ${nextNum}`;
     const newKey = nextKey();
     const panelType = initialPanel?.type ?? (initialPanel?.path ? "preview" : "terminal");
-    const newPanel: Panel = { key: newKey, ...initialPanel, type: panelType };
+    const newPanel: Panel = { ...initialPanel, key: newKey, type: panelType };
     const newTree = leaf(newKey);
 
     const updated = workspaces.map((w) =>
@@ -540,6 +494,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
     set({
       workspaces: [...updated, newWs],
       activeWorkspaceId: id,
+      drag: null,
       tree: newTree,
       panels: [newPanel],
       focused: newKey,
@@ -551,6 +506,8 @@ export const useSessions = create<SessionStore>((set, get) => ({
   removeWorkspace: (id) => {
     const { workspaces, activeWorkspaceId } = get();
     if (workspaces.length <= 1) return;
+    const target = workspaces.find((w) => w.id === id);
+    if (!target || !confirmDiscard(target.panels.map((p) => p.key))) return;
 
     const nextWorkspaces = workspaces.filter((w) => w.id !== id);
     if (activeWorkspaceId === id) {
@@ -558,6 +515,7 @@ export const useSessions = create<SessionStore>((set, get) => ({
       set({
         workspaces: nextWorkspaces,
         activeWorkspaceId: fallback.id,
+        drag: null,
         tree: fallback.tree,
         panels: fallback.panels,
         focused: fallback.focused,

@@ -61,11 +61,8 @@ fn is_windows_drive_path(s: &str) -> bool {
 }
 
 fn is_unc_path(s: &str) -> bool {
-    if s.starts_with(r"\\") || s.starts_with("//") {
-        return true;
-    }
-    let upper = s.to_ascii_uppercase();
-    upper.starts_with(r"\\?\UNC\") || upper.starts_with(r"\??\UNC\")
+    let normalized = s.replace('/', "\\");
+    normalized.starts_with(r"\\") || normalized.starts_with(r"\??\")
 }
 
 fn has_ntfs_ads_colon(path: &str) -> bool {
@@ -137,7 +134,7 @@ pub fn validate_reveal_target(raw: &str) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+fn install_file_atomic(from: &Path, to: &Path, overwrite: bool) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
@@ -146,13 +143,8 @@ fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
     let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
 
-    let ok = unsafe {
-        MoveFileExW(
-            from_w.as_ptr(),
-            to_w.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    let flags = MOVEFILE_WRITE_THROUGH | if overwrite { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    let ok = unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), flags) };
     if ok == 0 {
         Err(std::io::Error::last_os_error())
     } else {
@@ -161,8 +153,13 @@ fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(from, to)
+fn install_file_atomic(from: &Path, to: &Path, overwrite: bool) -> std::io::Result<()> {
+    if overwrite {
+        fs::rename(from, to)
+    } else {
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -174,6 +171,7 @@ pub struct FileStat {
 
 #[tauri::command]
 pub fn fs_read_text(path: String) -> Result<String, String> {
+    validate_reveal_target(&path)?;
     let p = Path::new(&path);
     let file = fs::File::open(p).map_err(|e| format!("Could not open file '{path}': {e}"))?;
 
@@ -189,6 +187,9 @@ pub fn fs_read_text(path: String) -> Result<String, String> {
         ));
     }
 
+    if buf.contains(&0) {
+        return Err("Binary files cannot be previewed as text".to_string());
+    }
     String::from_utf8(buf).map_err(|e| format!("Could not read UTF-8 content: {e}"))
 }
 
@@ -197,8 +198,8 @@ pub fn validate_write_path(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Empty path".to_string());
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err("Blocked control characters in path".to_string());
+    if raw != trimmed || raw.chars().any(|c| c.is_control()) {
+        return Err("Blocked control characters or outer whitespace in path".to_string());
     }
     if is_unc_path(trimmed) {
         return Err(format!("Blocked UNC path: {trimmed}"));
@@ -206,50 +207,73 @@ pub fn validate_write_path(raw: &str) -> Result<String, String> {
     if has_ntfs_ads_colon(trimmed) {
         return Err(format!("Blocked NTFS alternate data stream path: {trimmed}"));
     }
-    Ok(trimmed.to_string())
+    // Do not let Win32 reinterpret aliases, device names or drive-relative paths.
+    let tail = if is_windows_drive_path(raw) {
+        raw.get(3..).ok_or("Missing file name")?
+    } else {
+        #[cfg(windows)]
+        if raw.starts_with(['/', '\\']) {
+            return Err("Missing drive letter".to_string());
+        }
+        raw
+    };
+    if tail.is_empty() || tail.ends_with(['/', '\\']) {
+        return Err("Missing file name".to_string());
+    }
+    for part in tail.split(['/', '\\']) {
+        let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
+                .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"));
+        if device || part.ends_with(['.', ' ']) || part.contains(['<', '>', '"', '|', '?', '*']) {
+            return Err(format!("Invalid Windows path component: {part}"));
+        }
+    }
+    Ok(raw.to_string())
 }
 
 #[tauri::command]
-pub fn fs_write_text(path: String, content: String) -> Result<(), String> {
+pub fn fs_write_text(path: String, content: String, overwrite: Option<bool>) -> Result<(), String> {
     let safe_path = validate_write_path(&path)?;
     let p = Path::new(&safe_path);
-    let parent_dir = match p.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            parent.to_path_buf()
-        }
-        _ => PathBuf::from("."),
-    };
-
-    let file_name = p
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("binbox_file");
+    let name = p.file_name().ok_or("Missing file name")?;
+    let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    // Keep the canonical extended prefix for MoveFileExW beyond MAX_PATH.
+    let parent_dir = parent.canonicalize().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    if !is_windows_drive_path(&clean(&parent_dir)) {
+        return Err("Blocked non-local write directory".to_string());
+    }
+    let destination = parent_dir.join(name);
+    let overwrite = overwrite.unwrap_or(false);
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_path = parent_dir.join(format!(
-        ".{file_name}.tmp.{}.{nanos}.{seq}",
+        ".binbox.tmp.{}.{nanos}.{seq}",
         std::process::id()
     ));
 
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("Could not create temporary file: {e}"))?;
     let write_res = (|| -> std::io::Result<()> {
-        let mut tmp_file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
         tmp_file.write_all(content.as_bytes())?;
         tmp_file.sync_all()?;
         drop(tmp_file);
-        replace_file_atomic(&tmp_path, p)
+        install_file_atomic(&tmp_path, &destination, overwrite)
     })();
 
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp_path);
+        if !overwrite && e.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err("FILE_EXISTS".to_string());
+        }
         return Err(format!("Could not write file: {e}"));
     }
 
@@ -258,6 +282,7 @@ pub fn fs_write_text(path: String, content: String) -> Result<(), String> {
 
 #[tauri::command]
 pub fn fs_stat(path: String) -> Result<FileStat, String> {
+    validate_reveal_target(&path)?;
     let p = Path::new(&path);
     let meta = fs::metadata(p).map_err(|e| e.to_string())?;
     let modified_ms = meta
@@ -303,11 +328,13 @@ pub fn fs_reveal(app: tauri::AppHandle, path: String) -> Result<(), String> {
 #[tauri::command]
 pub fn fs_resolve_path(base: Option<String>, target: String) -> Result<String, String> {
     let raw_target = target.trim().trim_matches(|c| c == '\'' || c == '"');
+    validate_reveal_target(raw_target)?;
     let target_path = Path::new(raw_target);
 
     let candidate = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else if let Some(ref b) = base {
+        validate_reveal_target(b)?;
         Path::new(b).join(target_path)
     } else {
         std::env::current_dir()
@@ -317,9 +344,7 @@ pub fn fs_resolve_path(base: Option<String>, target: String) -> Result<String, S
 
     if candidate.exists() {
         let canonical = candidate.canonicalize().map_err(|e| e.to_string())?;
-        let s = canonical.to_string_lossy().to_string();
-        let clean = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
-        Ok(clean)
+        validate_reveal_target(&clean(&canonical))
     } else {
         Err(format!("File does not exist: {}", candidate.display()))
     }
@@ -345,6 +370,9 @@ pub struct DirListing {
 
 fn clean(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
     s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
 }
 
@@ -358,13 +386,14 @@ pub fn fs_list_dir(
     show_hidden: Option<bool>,
 ) -> Result<DirListing, String> {
     let dir = match path {
-        Some(p) if !p.trim().is_empty() => PathBuf::from(p),
+        Some(p) if !p.trim().is_empty() => PathBuf::from(validate_reveal_target(&p)?),
         _ => std::env::current_dir().map_err(|e| e.to_string())?,
     };
 
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("Could not access directory '{}': {e}", dir.display()))?;
+    validate_reveal_target(&clean(&dir))?;
     if !dir.is_dir() {
         return Err(format!("Not a directory: {}", clean(&dir)));
     }
@@ -528,7 +557,7 @@ mod tests {
     fn write_read_stat_and_resolve_roundtrip() {
         let dir = temp_test_dir("roundtrip");
         let file = dir.join("nested").join("hello.txt");
-        fs_write_text(file.to_string_lossy().to_string(), "hello binbox".to_string()).unwrap();
+        fs_write_text(file.to_string_lossy().to_string(), "hello binbox".to_string(), None).unwrap();
 
         let text = fs_read_text(file.to_string_lossy().to_string()).unwrap();
         assert_eq!(text, "hello binbox");
@@ -600,10 +629,10 @@ mod tests {
         let dir = temp_test_dir("atomic_overwrite");
         let file = dir.join("config.txt");
 
-        fs_write_text(file.to_string_lossy().to_string(), "v1".to_string()).unwrap();
+        fs_write_text(file.to_string_lossy().to_string(), "v1".to_string(), None).unwrap();
         assert_eq!(fs_read_text(file.to_string_lossy().to_string()).unwrap(), "v1");
 
-        fs_write_text(file.to_string_lossy().to_string(), "v2-updated".to_string()).unwrap();
+        fs_write_text(file.to_string_lossy().to_string(), "v2-updated".to_string(), Some(true)).unwrap();
         assert_eq!(
             fs_read_text(file.to_string_lossy().to_string()).unwrap(),
             "v2-updated"

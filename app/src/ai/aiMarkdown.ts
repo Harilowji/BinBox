@@ -57,21 +57,69 @@ export function normalizeAiEndpoint(raw: string): NormalizedEndpoint {
  * Removes `<think>...</think>` reasoning blocks (including unclosed streaming tails
  * when a model like Qwen3 starts emitting a reasoning block mid-stream).
  */
-export function stripThinkBlocks(raw: string): string {
-  if (!raw) return "";
-  // 1. Strip all complete <think>...</think> segments (case-insensitive, multiline).
-  let cleaned = raw.replace(/<think\b[^>]*>[\s\S]*?<\/think>/gi, "");
-  // 2. If an unclosed <think> tag remains (e.g. mid-stream or truncated), hide its tail.
-  const openIdx = cleaned.search(/<think\b[^>]*>/i);
-  if (openIdx !== -1) {
-    cleaned = cleaned.slice(0, openIdx);
+export function stripThinkBlocks(raw: string, finished = false): string {
+  let visible = "";
+  let depth = 0;
+  let start = 0;
+  for (const tag of raw.matchAll(/<(\/?)think\b[^>]*>/gi)) {
+    if (!depth) visible += raw.slice(start, tag.index);
+    depth = tag[1] ? Math.max(0, depth - 1) : depth + 1;
+    start = tag.index! + tag[0].length;
   }
-  // 3. Also guard against partial opening tag "<thi" at the very end of a stream chunk.
-  const partialTag = cleaned.match(/<(?:t|th|thi|thin|think)$/i);
-  if (partialTag && partialTag.index !== undefined) {
-    cleaned = cleaned.slice(0, partialTag.index);
+  if (!depth) {
+    const tail = raw.slice(start);
+    // A token can end after just '<', or anywhere in the opening tag's attributes.
+    visible += finished && tail.endsWith("<") ? tail : tail.replace(/<\/?(?:t|th|thi|thin|think\b[^>]*)?$/i, "");
   }
-  return cleaned.replace(/^\s+/, "");
+  return visible.trimStart();
+}
+
+/** OpenAI chat deltas arrive independently of HTTP chunks and SSE line breaks. */
+export class AiResponse {
+  private pending = "";
+  private json = false;
+  private sse = false;
+  private raw = "";
+  done = false;
+
+  private consume(data: string) {
+    if (data === "[DONE]") {
+      this.done = true;
+      return;
+    }
+    const parsed = JSON.parse(data);
+    if (parsed?.error) throw new Error(String(parsed.error.message ?? parsed.error));
+    const choice = parsed?.choices?.[0];
+    const delta = choice?.delta?.content ?? choice?.message?.content;
+    if (typeof delta === "string") this.raw += delta;
+  }
+
+  push(chunk: string) {
+    if (this.done) return;
+    this.pending += chunk;
+    if (!this.sse && /^\s*\{/.test(this.pending)) this.json = true;
+    if (this.json) return;
+    const lines = this.pending.split(/[\r\n]/);
+    this.pending = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("data:")) continue;
+      this.sse = true;
+      const data = trimmed.slice(5).trim();
+      if (data) this.consume(data);
+      if (this.done) break;
+    }
+  }
+
+  visible() {
+    return stripThinkBlocks(this.raw);
+  }
+
+  finish() {
+    if (this.json) this.consume(this.pending.trim());
+    else if (this.pending) this.push("\n");
+    return stripThinkBlocks(this.raw, true).trim();
+  }
 }
 
 /**

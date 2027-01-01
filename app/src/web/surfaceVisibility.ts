@@ -10,7 +10,7 @@ import { useSyncExternalStore } from "react";
  */
 export type SurfaceBlocker = "palette" | "settings" | "modal" | "context-menu" | "panel-menu";
 
-const blockers = new Set<string>();
+const blockers = new Set<SurfaceBlocker | symbol>();
 const listeners = new Set<() => void>();
 
 function notifyBlockers() {
@@ -25,17 +25,12 @@ export function setSurfaceBlocker(reason: SurfaceBlocker, active: boolean) {
   notifyBlockers();
 }
 
-let blockerSeq = 0;
-
 /** Cấp một blocker token riêng; gọi hàm trả về để nhả ra khi popup/menu đóng. */
 export function acquireSurfaceBlocker(prefix = "overlay"): () => void {
-  const token = `${prefix}:${++blockerSeq}`;
+  const token = Symbol(prefix);
   blockers.add(token);
   notifyBlockers();
-  let released = false;
   return () => {
-    if (released) return;
-    released = true;
     if (blockers.delete(token)) notifyBlockers();
   };
 }
@@ -47,10 +42,10 @@ function subscribe(listener: () => void) {
   };
 }
 
-const isBlocked = () => blockers.size > 0;
+export const isSurfaceBlocked = () => blockers.size > 0;
 
 export function useSurfaceBlocked() {
-  return useSyncExternalStore(subscribe, isBlocked, isBlocked);
+  return useSyncExternalStore(subscribe, isSurfaceBlocked, isSurfaceBlocked);
 }
 
 /**

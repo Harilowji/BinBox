@@ -19,7 +19,7 @@ export const MIN_RATIO = 0.12;
 
 export const leaf = (key: string): Node => ({ kind: "leaf", key });
 
-const clampRatio = (r: number) =>
+export const clampRatio = (r: number) =>
   Number.isFinite(r) ? Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, r)) : 0.5;
 
 /** Duyệt trái→phải. Dùng cho Tab/Shift-Tab và cho bài kiểm. */
@@ -30,12 +30,17 @@ export function leaves(n: Node | null): string[] {
 
 /** Tách lá `key` làm đôi; lá mới nằm ở nhánh `b`. Không tìm thấy `key` thì trả cây cũ. */
 export function splitAt(root: Node, key: string, dir: Dir, newKey: string): Node {
-  if (root.kind === "leaf") {
-    return root.key === key
-      ? { kind: "split", dir, ratio: 0.5, a: leaf(key), b: leaf(newKey) }
-      : root;
+  if (leaves(root).includes(newKey)) return root;
+  function split(n: Node): Node {
+    if (n.kind === "leaf") {
+      return n.key === key ? { kind: "split", dir, ratio: 0.5, a: n, b: leaf(newKey) } : n;
+    }
+    const a = split(n.a);
+    if (a !== n.a) return { ...n, a };
+    const b = split(n.b);
+    return b === n.b ? n : { ...n, b };
   }
-  return { ...root, a: splitAt(root.a, key, dir, newKey), b: splitAt(root.b, key, dir, newKey) };
+  return split(root);
 }
 
 /**
@@ -79,16 +84,17 @@ export function nextLeaf(root: Node | null, key: string, step: 1 | -1): string |
 
 /** Hoán đổi vị trí của 2 panel lá trong cây. */
 export function swapLeaves(root: Node, key1: string, key2: string): Node {
-  if (root.kind === "leaf") {
-    if (root.key === key1) return { ...root, key: key2 };
-    if (root.key === key2) return { ...root, key: key1 };
-    return root;
+  const keys = leaves(root);
+  if (key1 === key2 || !keys.includes(key1) || !keys.includes(key2)) return root;
+  function swap(n: Node): Node {
+    if (n.kind === "leaf") {
+      if (n.key === key1) return leaf(key2);
+      if (n.key === key2) return leaf(key1);
+      return n;
+    }
+    return { ...n, a: swap(n.a), b: swap(n.b) };
   }
-  return {
-    ...root,
-    a: swapLeaves(root.a, key1, key2),
-    b: swapLeaves(root.b, key1, key2),
-  };
+  return swap(root);
 }
 
 export type DropPosition = "left" | "right" | "top" | "bottom" | "center";
@@ -109,7 +115,7 @@ export function moveLeafTo(
 
   // 1. Tách sourceKey ra khỏi cây trước
   const withoutSource = removeLeaf(root, sourceKey);
-  if (!withoutSource) return root;
+  if (!withoutSource || withoutSource === root || !leaves(withoutSource).includes(targetKey)) return root;
 
   // 2. Chèn sourceKey vào vị trí tương ứng cạnh targetKey
   const dir: Dir = position === "left" || position === "right" ? "row" : "col";
@@ -156,10 +162,11 @@ const ROOT_RATIO = 0.32;
 
 /** Chèn một lá mới thành nhánh ngoài cùng của cây. */
 export function insertAtRoot(root: Node, key: string, position: RootPosition, ratio = ROOT_RATIO): Node {
+  if (leaves(root).includes(key)) return root;
   const dir: Dir = position === "left" || position === "right" ? "row" : "col";
   return position === "left" || position === "top"
-    ? { kind: "split", dir, ratio, a: leaf(key), b: root }
-    : { kind: "split", dir, ratio: 1 - ratio, a: root, b: leaf(key) };
+    ? { kind: "split", dir, ratio: clampRatio(ratio), a: leaf(key), b: root }
+    : { kind: "split", dir, ratio: clampRatio(1 - ratio), a: root, b: leaf(key) };
 }
 
 /**
@@ -168,6 +175,6 @@ export function insertAtRoot(root: Node, key: string, position: RootPosition, ra
  */
 export function moveLeafToRoot(root: Node, key: string, position: RootPosition, ratio?: number): Node {
   const rest = removeLeaf(root, key);
-  if (!rest) return root;
+  if (!rest || rest === root) return root;
   return insertAtRoot(rest, key, position, ratio);
 }

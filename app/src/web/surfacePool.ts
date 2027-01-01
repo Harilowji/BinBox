@@ -5,7 +5,7 @@
  * GPU work riêng của nó. Mở mười Browser panel là mười renderer, và không có gì trong
  * Tethys tự dừng lại — nên chỗ dừng phải được viết ra ở đây.
  *
- * Panel bị đẩy ra khỏi pool không mất gì: URL vẫn nằm trong store, panel quay về iframe và
+ * Panel bị đẩy ra khỏi pool không mất gì: URL vẫn nằm trong store, panel tạm dừng và
  * có nút bật lại native. Đây là nhường chỗ, không phải đóng tab.
  */
 export const MAX_NATIVE_SURFACES = 4;
@@ -17,6 +17,7 @@ type Entry = {
 };
 
 const entries = new Map<string, Entry>();
+let order = 0;
 
 const debugEnabled = () => {
   try {
@@ -35,8 +36,8 @@ const trace = (event: string, panelKey: string) => {
  * Xin một chỗ trong pool. Vượt trần thì panel ít dùng nhất bị park để nhường chỗ,
  * và panel vừa xin luôn là panel mới nhất nên nó không tự đẩy chính mình.
  */
-export function claimSurfaceSlot(panelKey: string, park: () => void) {
-  entries.set(panelKey, { touched: Date.now(), park });
+export function claimSurfaceSlot(panelKey: string, park: () => void, focused?: string | null) {
+  entries.set(panelKey, { touched: ++order, park });
   trace("claim", panelKey);
 
   while (entries.size > MAX_NATIVE_SURFACES) {
@@ -44,12 +45,13 @@ export function claimSurfaceSlot(panelKey: string, park: () => void) {
     let oldest = Infinity;
     for (const [key, entry] of entries) {
       if (key === panelKey) continue;
+      if (key === focused) continue;
       if (entry.touched < oldest) {
         oldest = entry.touched;
         oldestKey = key;
       }
     }
-    if (!oldestKey) break;
+    if (oldestKey === null) break;
     const victim = entries.get(oldestKey)!;
     entries.delete(oldestKey);
     trace("park", oldestKey);
@@ -59,7 +61,7 @@ export function claimSurfaceSlot(panelKey: string, park: () => void) {
 
 export function touchSurfaceSlot(panelKey: string) {
   const entry = entries.get(panelKey);
-  if (entry) entry.touched = Date.now();
+  if (entry) entry.touched = ++order;
 }
 
 export function releaseSurfaceSlot(panelKey: string) {

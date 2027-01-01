@@ -13,10 +13,6 @@ pub type SessionId = u32;
 /// Tăng lên 64 để hỗ trợ lượng stream lớn mượt mà không gây nghẽn UI, nhưng vẫn chặn phình RAM.
 const MAX_IN_FLIGHT: usize = 64;
 
-/// Hạn chờ ACK 450ms để vừa không treo terminal vừa tránh bị WebView2 throttle khi thu nhỏ
-/// vượt qua backpressure mỗi 150ms.
-const ACK_TIMEOUT: Duration = Duration::from_millis(450);
-
 const READ_BUF: usize = 1 << 16;
 /// Số chunk tối đa giữa thread đọc ConPTY và thread gom/gửi IPC.
 const PIPE_QUEUE_CAP: usize = 32;
@@ -314,31 +310,12 @@ impl Flow {
         }
     }
 
-    fn acquire(&self, chunk_len: usize) -> bool {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closed {
-            return false;
-        }
-        // Các chunk nhỏ như phím gõ / prompt echo (< 512 bytes) không bị nghẽn backpressure
-        if chunk_len < 512 {
-            return true;
-        }
-        while st.in_flight >= MAX_IN_FLIGHT && !st.closed {
-            let (guard, timeout) = self
-                .cv
-                .wait_timeout(st, ACK_TIMEOUT)
-                .unwrap_or_else(|e| e.into_inner());
-            st = guard;
-            if st.closed {
-                return false;
-            }
-            if timeout.timed_out() {
-                // Thoát nghẽn dây chuyền từng bước (1 slot) thay vì xả nửa cửa sổ, tránh bơm
-                // hàng MB vào IPC buffer khi cửa sổ bị thu nhỏ (Chromium throttle timer 1s).
-                st.in_flight = st.in_flight.saturating_sub(1);
-                break;
-            }
-        }
+    fn acquire(&self) -> bool {
+        // xterm acknowledges every frame, including short echoes. A suspended webview
+        // must not accumulate unbounded IPC data by granting itself timeout credits.
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.cv.wait_while(st, |s| !s.closed && s.in_flight >= MAX_IN_FLIGHT)
+            .unwrap_or_else(|e| e.into_inner());
         if st.closed {
             return false;
         }
@@ -360,12 +337,63 @@ impl Flow {
 }
 
 pub struct PtySession {
+    inner: Arc<SessionInner>,
+}
+
+struct SessionInner {
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
-    tx_write: Arc<Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>>,
-    child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
-    job: Arc<Mutex<Option<ProcessJob>>>,
-    flow: Arc<Flow>,
+    tx_write: Mutex<Option<std::sync::mpsc::SyncSender<Vec<u8>>>>,
+    process: Mutex<Option<(Box<dyn Child + Send + Sync>, Option<ProcessJob>)>>,
+    flow: Flow,
     alive: Arc<AtomicBool>,
+}
+
+impl SessionInner {
+    fn shutdown(self: &Arc<Self>, wait_sync: bool) {
+        self.alive.store(false, Ordering::Release);
+        self.flow.close();
+        self.tx_write.lock().unwrap_or_else(|e| e.into_inner()).take();
+        // EOF, IPC failure and explicit close compete for one cleanup owner.
+        let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((mut child, job)) = process else { return };
+        let inner = Arc::clone(self);
+        let finish = move || {
+            drop(job); // KILL_ON_JOB_CLOSE, including descendants
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+            let master = inner.master.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(master);
+            let _ = child.wait();
+        };
+        if wait_sync {
+            finish();
+        } else {
+            std::thread::spawn(finish);
+        }
+    }
+}
+
+fn pump_output(
+    mut reader: impl Read,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    alive: &AtomicBool,
+) {
+    let mut chunk = vec![0u8; READ_BUF];
+    while alive.load(Ordering::Acquire) {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if tx.send(chunk[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    // ClosePseudoConsole can wait for its final pipe writes on Windows 10/11.
+    // The master owns another read handle, so dropping this clone isn't enough.
+    drop(tx);
+    let _ = std::io::copy(&mut reader, &mut std::io::sink());
 }
 
 static DEFAULT_SHELL: OnceLock<String> = OnceLock::new();
@@ -536,7 +564,7 @@ fn build_shell_command(shell: &str, cwd: Option<&str>) -> CommandBuilder {
         // xuống dòng chứ không phải chạy lệnh, phát C ở đó thì panel kẹt "đang chạy"
         // vĩnh viễn vì chẳng bao giờ có D tương ứng.
         let mut script = String::from(
-            r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $global:__prompt_orig = $function:prompt; function prompt { $exit = $LASTEXITCODE; $e = [char]27; $cwd = $executionContext.SessionState.Path.CurrentLocation.Path; [Console]::Write("$e]133;D;$exit`a$e]7;file:///$($cwd.Replace([char]92,'/'))`a$e]133;A`a"); $p = if ($global:__prompt_orig) { & $global:__prompt_orig } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }; [Console]::Write("$e]133;B`a"); return $p }; try { Set-PSReadLineKeyHandler -Chord Enter -ScriptBlock { $l = $null; $c = $null; [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$l, [ref]$c); [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine(); if ($l -and $l.Trim()) { $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($l, [ref]$null, [ref]$errs); if (-not ($errs | Where-Object { $_.IncompleteInput })) { $e = [char]27; $one = $l.Replace([char]13, ' ').Replace([char]10, ' '); [Console]::Write("$e]133;C;$one`a") } } } } catch {}"#,
+            r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::InputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $global:__prompt_orig = $function:prompt; function prompt { $exit = if ($?) { 0 } elseif ($LASTEXITCODE) { $LASTEXITCODE } else { 1 }; $e = [char]27; $cwd = $executionContext.SessionState.Path.CurrentLocation.Path.Replace('%','%25').Replace('#','%23').Replace(' ','%20').Replace([char]92,'/'); [Console]::Write("$e]133;D;$exit`a$e]7;file:///$cwd`a$e]133;A`a"); $p = if ($global:__prompt_orig) { & $global:__prompt_orig } else { "PS $($executionContext.SessionState.Path.CurrentLocation)> " }; [Console]::Write("$e]133;B`a"); return $p }; try { Set-PSReadLineKeyHandler -Chord Enter -ScriptBlock { $l = $null; $c = $null; [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$l, [ref]$c); [Microsoft.PowerShell.PSConsoleReadLine]::AcceptLine(); if ($l -and $l.Trim()) { $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseInput($l, [ref]$null, [ref]$errs); if (-not ($errs | Where-Object { $_.IncompleteInput })) { $e = [char]27; $one = $l -replace '[\x00-\x1f\x7f-\x9f]', ' '; [Console]::Write("$e]133;C;$one`a") } } } } catch {}"#,
         );
         // Windows PowerShell 5.1 (rơi về khi không có `pwsh` trên PATH) không có `$PSStyle`
         // — tính năng của PowerShell 7.2+ — nên `Get-ChildItem`/`dir`/`ls` ra chữ trắng
@@ -677,10 +705,9 @@ impl PtySession {
         // Bỏ slave để reader nhận EOF khi shell thoát.
         drop(pair.slave);
 
-        let mut reader = pair.master.try_clone_reader().map_err(|e| anyhow!("reader: {e}"))?;
+        let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("reader: {e}"))?;
         let mut writer = pair.master.take_writer().map_err(|e| anyhow!("writer: {e}"))?;
 
-        let flow = Arc::new(Flow::new());
         let alive = Arc::new(AtomicBool::new(true));
 
         // ── Luồng ghi stdin bất đồng bộ (Dedicated Background Writer Thread) ───
@@ -699,66 +726,36 @@ impl PtySession {
             }
         });
 
-        let child = Arc::new(Mutex::new(Some(child)));
-        let job = Arc::new(Mutex::new(job));
-        let tx_write = Arc::new(Mutex::new(Some(tx_write)));
+        let inner = Arc::new(SessionInner {
+            master: Mutex::new(Some(pair.master)),
+            tx_write: Mutex::new(Some(tx_write)),
+            process: Mutex::new(Some((child, job))),
+            flow: Flow::new(),
+            alive: alive.clone(),
+        });
 
         // ── Pipeline đọc -> gom/giải mã biên UTF-8 -> gửi IPC (Strict FIFO) ──
         // Chỉ có MỘT luồng duy nhất gọi `ch.send(...)`, loại bỏ hoàn toàn lỗi đảo thứ tự
         // chunk, không cần mutex cho buffer output, không cắt ngang ký tự UTF-8 đa byte,
         // và ngủ hẳn trong kernel khi terminal rảnh (0 wakeups/giây).
         let (tx_out, rx_out) = std::sync::mpsc::sync_channel::<Vec<u8>>(PIPE_QUEUE_CAP);
-        {
-            let alive = alive.clone();
-            std::thread::spawn(move || {
-                let mut chunk = vec![0u8; READ_BUF];
-                loop {
-                    if !alive.load(Ordering::Acquire) {
-                        break;
-                    }
-                    match reader.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx_out.send(chunk[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-                // Không hạ `alive` ở đây: thả `tx_out` để luồng Emitter rút sạch mọi chunk
-                // cuối đang nằm trong hàng đợi `rx_out` trước khi chốt `alive = false`.
-            });
-        }
+        std::thread::spawn(move || pump_output(reader, tx_out, &alive));
 
         {
             let ch = on_data;
-            let alive = alive.clone();
-            let flow = flow.clone();
-            let tx_write_eof = Arc::clone(&tx_write);
-            let child_eof = Arc::clone(&child);
-            let job_eof = Arc::clone(&job);
+            let inner = Arc::clone(&inner);
             let flush_dur = Duration::from_millis(flush_ms.max(1));
             std::thread::spawn(move || {
                 use std::sync::mpsc::RecvTimeoutError;
 
                 let send_chunk = |out: Vec<u8>| -> bool {
-                    // `flow.acquire` trả `false` ngay lập tức nếu `shutdown()` đã đóng session
-                    // (kể cả với chunk < 512 byte), đồng thời cho phép xả hết buffer khi shell EOF.
-                    if !flow.acquire(out.len()) {
-                        return false;
-                    }
-                    if ch.send(InvokeResponseBody::Raw(out)).is_err() {
-                        alive.store(false, Ordering::Release);
-                        flow.close();
-                        return false;
-                    }
-                    true
+                    inner.flow.acquire() && ch.send(InvokeResponseBody::Raw(out)).is_ok()
                 };
 
                 let mut splitter = Utf8StreamSplitter::with_capacity(READ_BUF);
                 let mut stale_utf8_ticks: u8 = 0;
 
-                loop {
+                while inner.alive.load(Ordering::Acquire) {
                     let next = if splitter.is_empty() {
                         rx_out.recv().map_err(|_| RecvTimeoutError::Disconnected)
                     } else {
@@ -803,32 +800,20 @@ impl PtySession {
                         }
                     }
                 }
-                alive.store(false, Ordering::Release);
-                flow.close();
+                // Unblock a full sync_channel before closing the master or waiting on the child.
+                drop(rx_out);
+                inner.shutdown(true);
                 // Gửi frame 0-byte báo EOF tức thì cho frontend (thay thế vòng polling pty_alive 1Hz).
                 let _ = ch.send(InvokeResponseBody::Raw(Vec::new()));
-                // Giải phóng ngay writer/child/Job handle khi shell tự thoát (`exit`), không đợi đóng panel.
-                let _ = tx_write_eof.lock().unwrap_or_else(|e| e.into_inner()).take();
-                if let Some(mut exited_child) = child_eof.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                    let _ = exited_child.try_wait();
-                }
-                let _ = job_eof.lock().unwrap_or_else(|e| e.into_inner()).take();
             });
         }
 
-        Ok(PtySession {
-            master: Mutex::new(Some(pair.master)),
-            tx_write,
-            child,
-            job,
-            flow,
-            alive,
-        })
+        Ok(PtySession { inner })
     }
 
     /// Gửi dữ liệu tới stdin của tiến trình con thông qua kênh có giới hạn (tránh phình RAM khi child treo).
     pub fn write(&self, data: &[u8]) -> Result<()> {
-        let tx = self.tx_write.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let tx = self.inner.tx_write.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(tx) = tx else {
             return Err(anyhow!("pty session is closed"));
         };
@@ -836,7 +821,7 @@ impl PtySession {
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
-        let master = self.master.lock().unwrap_or_else(|e| e.into_inner());
+        let master = self.inner.master.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref m) = *master else {
             return Err(anyhow!("pty session is closed"));
         };
@@ -851,11 +836,11 @@ impl PtySession {
 
     /// Frontend báo đã ghi xong `k` chunk vào xterm.
     pub fn ack(&self, k: usize) {
-        self.flow.release(k);
+        self.inner.flow.release(k);
     }
 
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.inner.alive.load(Ordering::Acquire)
     }
 
     /// Dọn sạch session theo thứ tự an toàn (idempotent):
@@ -866,32 +851,7 @@ impl PtySession {
     /// 5) Thu gom exit status (`child.wait()`): đồng bộ khi thoát app (`wait_sync = true`),
     ///    hoặc trên background thread khi chỉ đóng một pane để không khựng UI/IPC.
     pub fn shutdown(&self, wait_sync: bool) {
-        self.alive.store(false, Ordering::SeqCst);
-        self.flow.close();
-
-        let _ = self.tx_write.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let job = self.job.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let master = self.master.lock().unwrap_or_else(|e| e.into_inner()).take();
-
-        if let Some(job) = job {
-            job.terminate();
-            drop(job);
-        }
-
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            drop(master);
-            if wait_sync {
-                let _ = child.wait();
-            } else {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-            }
-        } else {
-            drop(master);
-        }
+        self.inner.shutdown(wait_sync);
     }
 }
 
@@ -998,23 +958,34 @@ mod tests {
     fn test_flow_close_wakes_blocked_waiter_immediately() {
         let flow = Arc::new(Flow::new());
         for _ in 0..MAX_IN_FLIGHT {
-            assert!(flow.acquire(1024));
+            assert!(flow.acquire());
         }
 
         let waiter_flow = Arc::clone(&flow);
-        let start = std::time::Instant::now();
-        let handle = std::thread::spawn(move || waiter_flow.acquire(1024));
-
-        std::thread::sleep(Duration::from_millis(20));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(waiter_flow.acquire()).unwrap());
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
         flow.close();
+        assert!(!rx.recv_timeout(Duration::from_secs(2)).expect("blocked on shutdown"));
+        flow.release(MAX_IN_FLIGHT);
+        assert!(!flow.acquire(), "late ACK must not reopen flow");
+    }
 
-        let acquired = handle.join().expect("waiter thread panicked");
-        assert!(!acquired, "closed flow must reject acquire");
-        assert!(
-            start.elapsed() < ACK_TIMEOUT,
-            "flow.close() should wake waiter before ACK_TIMEOUT"
-        );
-        assert!(!flow.acquire(16), "small chunks must also fail once closed");
+    #[test]
+    fn close_with_full_output_queue_drains_remaining_pipe_bytes() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (done, result) = std::sync::mpsc::channel();
+        let alive = Arc::new(AtomicBool::new(true));
+        let reader_alive = alive.clone();
+        std::thread::spawn(move || {
+            let mut input = std::io::Cursor::new(vec![42; READ_BUF * 8]);
+            pump_output(&mut input, tx, &reader_alive);
+            done.send(input.position()).unwrap();
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap().len(), READ_BUF);
+        alive.store(false, Ordering::Release);
+        drop(rx);
+        assert_eq!(result.recv_timeout(Duration::from_secs(2)).unwrap(), (READ_BUF * 8) as u64);
     }
 
     #[test]

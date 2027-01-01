@@ -261,6 +261,48 @@ const SCHEMES = {
   Monochrome: SchemeMonochrome,
 } as const;
 
+/** Only restore supported fields; JSON on disk is not a typed ThemeOptions object. */
+export function restoreTheme(value: unknown): ThemeOptions {
+  const opts = { ...DEFAULTS };
+  if (!value || typeof value !== "object") return opts;
+  const saved = value as Record<string, unknown>;
+  for (const key of Object.keys(opts) as (keyof ThemeOptions)[]) {
+    const field = saved[key];
+    if (typeof opts[key] === "boolean" && typeof field === "boolean") {
+      Object.assign(opts, { [key]: field });
+    }
+  }
+  const number = (key: keyof ThemeOptions, min: number, max: number) => {
+    const v = saved[key];
+    return typeof v === "number" && Number.isFinite(v)
+      ? Math.max(min, Math.min(max, v)) : Number(DEFAULTS[key]);
+  };
+  opts.contrast = number("contrast", -1, 1);
+  opts.termOpacity = number("termOpacity", TERM_OPACITY_MIN, TERM_OPACITY_MAX);
+  opts.termChroma = number("termChroma", 1, 2.5);
+  opts.harmonize = number("harmonize", 0, 1);
+  opts.terminalFontSize = Math.round(number("terminalFontSize", 11, 20));
+  opts.terminalScrollback = Math.round(number("terminalScrollback", 1000, 20000));
+  for (const key of ["wallpaperPath", "sysfetchLogoPath"] as const) {
+    if (typeof saved[key] === "string") opts[key] = saved[key];
+  }
+  const { colorSource, surfaceStyle, scheme, layoutMode, terminalCursorStyle } = saved;
+  if (colorSource === "brand" || colorSource === "preset" || colorSource === "wallpaper") opts.colorSource = colorSource;
+  opts.colorPreset = COLOR_PRESETS.find((p) => p.id === saved.colorPreset)?.id ?? DEFAULTS.colorPreset;
+  if (surfaceStyle === "glass" || surfaceStyle === "flat") opts.surfaceStyle = surfaceStyle;
+  if (typeof scheme === "string" && Object.prototype.hasOwnProperty.call(SCHEMES, scheme)) opts.scheme = scheme as SchemeName;
+  if (layoutMode === "spiral" || layoutMode === "dwindle" || layoutMode === "manual") opts.layoutMode = layoutMode;
+  if (terminalCursorStyle === "block" || terminalCursorStyle === "bar" || terminalCursorStyle === "underline") {
+    opts.terminalCursorStyle = terminalCursorStyle;
+  }
+  if (typeof saved.appearanceVersion !== "number" || saved.appearanceVersion < 9) {
+    // Preserve the v9 monochrome migration without discarding keyboard or editor settings.
+    Object.assign(opts, { colorSource: "brand", surfaceStyle: "flat", scheme: "Monochrome", dark: true,
+      contrast: 0.15, termChroma: 1, termOpacity: 1, dockAutoHide: false, navAutoHide: false });
+  }
+  return opts;
+}
+
 /** Bảng màu Material You dựng từ một màu gốc bất kỳ — đường đi của chế độ `wallpaper`. */
 export function buildScheme(seed: number, o: ThemeOptions): DynamicScheme {
   const Ctor = SCHEMES[o.scheme];

@@ -5,7 +5,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Tiles } from "./layout/Tiles";
 import { useSessions, type PanelType, type Workspace } from "./store/sessions";
 import { useTheme, useThemeStore } from "./theme/useTheme";
-import { TERM_OPACITY_MAX, TERM_OPACITY_MIN } from "./theme/palette";
+import { restoreTheme, TERM_OPACITY_MAX, TERM_OPACITY_MIN } from "./theme/palette";
+import { confirmDiscard } from "./preview/dirty";
 import { CommandPalette } from "./palette/CommandPalette";
 import type { CommandItem } from "./palette/commands";
 import { Titlebar, type WorkspaceTab } from "./titlebar/Titlebar";
@@ -84,7 +85,7 @@ export default function App() {
           void getCurrentWindow().setFocus().catch(() => {});
         } catch {}
       }
-      const panel = document.querySelector<HTMLElement>(`[data-panel-key="${key}"]`);
+      const panel = document.querySelector<HTMLElement>(`[data-panel-key="${CSS.escape(key)}"]`);
       if (!panel || panel.classList.contains("hidden")) return;
       const terminalInput = panel.querySelector<HTMLElement>(".xterm-helper-textarea");
       (terminalInput ?? panel).focus({ preventScroll: true });
@@ -163,10 +164,12 @@ export default function App() {
   // không có bước này thì modal nằm *dưới* trang web và bấm không trúng.
   useEffect(() => {
     setSurfaceBlocker("palette", paletteOpen);
+    return () => setSurfaceBlocker("palette", false);
   }, [paletteOpen]);
 
   useEffect(() => {
     setSurfaceBlocker("settings", settingsOpen);
+    return () => setSurfaceBlocker("settings", false);
   }, [settingsOpen]);
 
   // Phím tắt bấm khi con trỏ đang ở trong trang web đi tới WebView2 của overlay, không tới
@@ -253,7 +256,7 @@ export default function App() {
         layout?: any;
         panels?: any;
         focused?: string;
-        theme_opts?: any;
+        theme_opts?: unknown;
         workspaces?: any;
         active_workspace_id?: string;
         background_settings?: any;
@@ -264,7 +267,7 @@ export default function App() {
             if (saved.background_settings) {
               useBackgroundStore.getState().restoreBackground(saved.background_settings);
             }
-            if (saved.workspaces && saved.workspaces.length > 0) {
+            if (Array.isArray(saved.workspaces) && saved.workspaces.length > 0) {
               restore(
                 saved.layout ?? null,
                 saved.panels ?? [],
@@ -275,31 +278,7 @@ export default function App() {
             } else if (saved.layout && saved.panels) {
               restore(saved.layout, saved.panels, saved.focused ?? null);
             }
-            if (saved.theme_opts) {
-              // Nâng cấp mốc v0.2.0 sang phong cách Dark Minimalist / Monochrome đồng bộ logo BinBox Studio.
-              const savedTheme = saved.theme_opts as Record<string, unknown>;
-              const legacyAppearance = savedTheme.appearanceVersion === undefined;
-              const preV9 =
-                legacyAppearance ||
-                (typeof savedTheme.appearanceVersion === "number" && savedTheme.appearanceVersion < 9);
-              setOpts(
-                preV9
-                  ? {
-                      ...savedTheme,
-                      appearanceVersion: 9,
-                      colorSource: "brand",
-                      surfaceStyle: "flat",
-                      scheme: "Monochrome",
-                      dark: true,
-                      contrast: 0.15,
-                      termChroma: 1.0,
-                      dockAutoHide: false,
-                      navAutoHide: false,
-                      termOpacity: 1.0,
-                    }
-                  : savedTheme,
-              );
-            }
+            if (saved.theme_opts) setOpts(restoreTheme(saved.theme_opts));
           }
         })
         .catch(() => {})
@@ -321,28 +300,41 @@ export default function App() {
   // Lắng nghe thẳng trên Zustand store thay vì subscribe vào React state của App để kéo thanh
   // chia ở 60fps không làm re-render toàn bộ App, Titlebar hay Dock.
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || !("__TAURI_INTERNALS__" in window)) return;
     let timer: number | null = null;
+    const save = () => {
+      const s = useSessions.getState();
+      return invoke("storage_save_state", {
+        state: {
+          layout: s.tree,
+          panels: s.panels,
+          focused: s.focused,
+          theme_opts: useThemeStore.getState().opts,
+          workspaces: s.workspaces,
+          active_workspace_id: s.activeWorkspaceId,
+          background_settings: useBackgroundStore.getState().background,
+        },
+      });
+    };
     const scheduleSave = () => {
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
-        const s = useSessions.getState();
-        const themeOpts = useThemeStore.getState().opts;
-        const bg = useBackgroundStore.getState().background;
-        invoke("storage_save_state", {
-          state: {
-            layout: s.tree,
-            panels: s.panels,
-            focused: s.focused,
-            theme_opts: themeOpts,
-            workspaces: s.workspaces,
-            active_workspace_id: s.activeWorkspaceId,
-            background_settings: bg,
-          },
-        }).catch(() => {});
+        save().catch(() => {});
       }, 500);
     };
+
+    const unsubscribeClose = safeSubscribe((disposed) =>
+      getCurrentWindow().onCloseRequested(async (event) => {
+        if (disposed() || !confirmDiscard()) {
+          event.preventDefault();
+          return;
+        }
+        if (timer !== null) window.clearTimeout(timer);
+        timer = null;
+        await save().catch((error) => console.error("Could not save workspace:", error));
+      }),
+    );
 
     scheduleSave();
     const unsubSessions = useSessions.subscribe((next, prev) => {
@@ -364,6 +356,7 @@ export default function App() {
     });
 
     return () => {
+      unsubscribeClose();
       unsubSessions();
       unsubTheme();
       unsubBg();
@@ -611,7 +604,7 @@ export default function App() {
             const cur = useSessions.getState().focused;
             if (cur) {
               remove(cur);
-              focusSelectedPanelInput();
+              if (useSessions.getState().focused !== cur) focusSelectedPanelInput();
             }
           }
           return;
@@ -656,7 +649,7 @@ export default function App() {
         const cur = useSessions.getState().focused;
         if (cur) {
           remove(cur);
-          focusSelectedPanelInput();
+          if (useSessions.getState().focused !== cur) focusSelectedPanelInput();
         }
       }
     };

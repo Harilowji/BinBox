@@ -342,7 +342,8 @@ pub fn run() {
                         sync_app_memory_targets(window.app_handle(), window.label(), false);
                     }
                 }
-                tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. } => {
+                // CloseRequested can still be vetoed by an unsaved editor.
+                tauri::WindowEvent::Destroyed => {
                     if is_main {
                         // Đóng cửa sổ chính phải dọn sạch đồng bộ toàn bộ PTY + watcher
                         // để không sót tiến trình con (`pwsh.exe`, node/agent...) (tiêu chí B4 / D4).
@@ -427,7 +428,7 @@ pub fn run() {
 }
 
 /// Dọn sạch toàn bộ PTY session (cả cây tiến trình con), file watcher và Wallpaper Engine watcher.
-/// Idempotent — an toàn khi gọi từ cả `CloseRequested`, `Destroyed` và `RunEvent::Exit`.
+/// Idempotent across window destruction and application exit.
 fn cleanup_app_resources(app: &tauri::AppHandle) {
     if let Some(mgr) = app.try_state::<PtyManager>() {
         mgr.kill_all_sync();

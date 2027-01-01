@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 /// 4. Các đường dẫn mặc định thông dụng trên Windows (C:, D:, E:...).
 pub fn detect_we_dir() -> Option<PathBuf> {
     // 1. Biến môi trường override
-    if let Some(dir) = std::env::var_os("BINBOX_WE_DIR").or_else(|| std::env::var_os("WALLPAPER_ENGINE_DIR")) {
+    for dir in ["BINBOX_WE_DIR", "WALLPAPER_ENGINE_DIR"].into_iter().filter_map(std::env::var_os) {
         let p = PathBuf::from(dir);
         if is_valid_we_dir(&p) {
             return Some(p);
@@ -65,7 +65,7 @@ pub fn is_valid_we_dir(path: &Path) -> bool {
     if !path.is_dir() {
         return false;
     }
-    path.join("config.json").is_file()
+    get_config_file(path).is_some()
         || path.join("wallpaper32.exe").is_file()
         || path.join("wallpaper64.exe").is_file()
 }

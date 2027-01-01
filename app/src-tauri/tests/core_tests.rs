@@ -27,7 +27,7 @@ fn temp_dir(prefix: &str) -> PathBuf {
 fn fs_roundtrip_resolve_and_listing() {
     let dir = temp_dir("binbox_int_fs");
     let nested = dir.join("sub").join("note.txt");
-    fs_write_text(nested.to_string_lossy().to_string(), "binbox ok".to_string()).unwrap();
+    fs_write_text(nested.to_string_lossy().to_string(), "binbox ok".to_string(), None).unwrap();
 
     let content = fs_read_text(nested.to_string_lossy().to_string()).unwrap();
     assert_eq!(content, "binbox ok");
@@ -59,6 +59,54 @@ fn fs_roundtrip_resolve_and_listing() {
     assert_eq!(names_with_hidden, vec!["sub", "zebra_dir", ".hidden"]);
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fs_create_never_clobbers_and_preserves_utf8_bytes() {
+    let dir = temp_dir("binbox_guard");
+    let file = dir.join("notes [1] # (draft) & 100%.diff");
+    let path = file.to_string_lossy().into_owned();
+    let text = "Xin ch\u{e0}o\r\n";
+    fs_write_text(path.clone(), text.into(), None).unwrap();
+    for flag in [None, Some(false)] {
+        assert_eq!(fs_write_text(path.clone(), "clobber".into(), flag).unwrap_err(), "FILE_EXISTS");
+        assert_eq!(fs::read(&file).unwrap(), text.as_bytes());
+    }
+    fs_write_text(path.clone(), "\u{feff}new\n".into(), Some(true)).unwrap();
+    assert_eq!(fs_read_text(path.clone()).unwrap(), "\u{feff}new\n");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    for bytes in [b"abc\0def".as_slice(), &[0xff, 0xfe]] {
+        fs::write(&file, bytes).unwrap();
+        assert!(fs_read_text(path.clone()).is_err());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fs_rejects_windows_path_aliases_before_io() {
+    for path in [
+        r"\/host\share\note", r"/\host\share\note", r"\??\C:\note", r"\\.\pipe\thing",
+        r"C:relative", r"C:", r"C:\foo\..\bar", r"..\note", r"C:\stream:$DATA",
+        r"C:\nul.txt", r"C:\com1.log", r"C:\aux \file", r"C:\note.", "C:\\note\n",
+    ] {
+        assert!(validate_write_path(path).is_err(), "{path:?}");
+    }
+    for path in [r"\/host\share\note", r"/\host\share\note", r"C:\note:stream"] {
+        assert!(validate_reveal_target(path).is_err());
+        assert!(validate_external_target(path).is_err());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn fs_long_path_atomic_write() {
+    let dir = temp_dir("binbox_long");
+    let file = dir.join("x".repeat(135)).join("y".repeat(135)).join("note.txt");
+    let path = file.to_string_lossy().into_owned();
+    fs_write_text(path.clone(), "old".into(), None).unwrap();
+    fs_write_text(path.clone(), "new".into(), Some(true)).unwrap();
+    assert_eq!(fs_read_text(path).unwrap(), "new");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

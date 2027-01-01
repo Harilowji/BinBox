@@ -6,7 +6,7 @@
  * bị unmount -> `usePty` cleanup giết PTY. Panel phải nằm **phẳng** ở một tầng duy nhất
  * và chỉ đổi toạ độ, thì phiên shell mới sống sót qua mọi thao tác split / kéo thả.
  */
-import { MIN_RATIO, type Dir, type Node, type Path } from "./tree";
+import { clampRatio, type Dir, type Node, type Path } from "./tree";
 import type { DropPosition, RootPosition } from "./tree";
 
 export type Rect = { x: number; y: number; w: number; h: number };
@@ -42,9 +42,6 @@ export const ROOT_EDGE = 26;
  */
 export const MIN_PANEL = 140;
 
-const clamp = (r: number) =>
-  Number.isFinite(r) ? Math.min(1 - MIN_RATIO, Math.max(MIN_RATIO, r)) : 0.5;
-
 /** Vị trí cắt tính bằng px, đã chặn hai đầu. Khung quá nhỏ để chặn thì chia đôi. */
 const clampPx = (v: number, avail: number) =>
   avail < MIN_PANEL * 2
@@ -61,33 +58,34 @@ export function computeLayout(root: Node | null, box: Rect, gutter = GUTTER): La
       rects.set(n.key, r);
       return;
     }
-    const ratio = clamp(n.ratio);
+    const ratio = clampRatio(n.ratio);
     const id = "g" + (path.join("") || "root");
+    const gap = Math.min(gutter, n.dir === "row" ? r.w : r.h);
 
     if (n.dir === "row") {
-      const avail = Math.max(0, r.w - gutter);
+      const avail = r.w - gap;
       const aw = clampPx(Math.round(avail * ratio), avail);
       walk(n.a, { x: r.x, y: r.y, w: aw, h: r.h }, [...path, "a"]);
       gutters.push({
         id,
         path,
         dir: "row",
-        rect: { x: r.x + aw, y: r.y, w: gutter, h: r.h },
+        rect: { x: r.x + aw, y: r.y, w: gap, h: r.h },
         parent: r,
       });
-      walk(n.b, { x: r.x + aw + gutter, y: r.y, w: avail - aw, h: r.h }, [...path, "b"]);
+      walk(n.b, { x: r.x + aw + gap, y: r.y, w: avail - aw, h: r.h }, [...path, "b"]);
     } else {
-      const avail = Math.max(0, r.h - gutter);
+      const avail = r.h - gap;
       const ah = clampPx(Math.round(avail * ratio), avail);
       walk(n.a, { x: r.x, y: r.y, w: r.w, h: ah }, [...path, "a"]);
       gutters.push({
         id,
         path,
         dir: "col",
-        rect: { x: r.x, y: r.y + ah, w: r.w, h: gutter },
+        rect: { x: r.x, y: r.y + ah, w: r.w, h: gap },
         parent: r,
       });
-      walk(n.b, { x: r.x, y: r.y + ah + gutter, w: r.w, h: avail - ah }, [...path, "b"]);
+      walk(n.b, { x: r.x, y: r.y + ah + gap, w: r.w, h: avail - ah }, [...path, "b"]);
     }
   };
 

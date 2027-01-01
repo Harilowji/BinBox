@@ -15,12 +15,9 @@ export function supportsNativeBrowser() {
   return "__TAURI_INTERNALS__" in window;
 }
 
-/**
- * Label cửa sổ overlay suy ra từ panelKey, nên một panel không bao giờ có hai cửa sổ.
- * Tauri chỉ nhận `a-zA-Z0-9-/:_`, còn panelKey có thể chứa bất cứ thứ gì.
- */
+/** Encode unsafe characters and the escape marker without merging distinct panel keys. */
 export function surfaceLabel(panelKey: string) {
-  return "browser-" + panelKey.replace(/[^a-zA-Z0-9-/:_]/g, "-");
+  return "browser-" + panelKey.replace(/[^a-zA-Z0-9-]/g, (c) => `_${c.charCodeAt(0).toString(16)}_`);
 }
 
 export function attachNativeBrowser(label: string) {
@@ -73,53 +70,19 @@ export function readNativeSurfaceLabels() {
 type Subscriber = (state: NativeBrowserState) => void;
 
 const subscribers = new Map<string, Set<Subscriber>>();
-let unlistenBridge: (() => void) | null = null;
-let bridgeGeneration = 0;
+let bridge: Promise<() => void> | null = null;
 
 function ensureGlobalListener() {
-  if (unlistenBridge !== null) return;
-  const gen = ++bridgeGeneration;
-  let resolvedUnlisten: (() => void) | null = null;
-  let tornDown = false;
-
-  const detach = () => {
-    if (tornDown) return;
-    tornDown = true;
-    const fn = resolvedUnlisten;
-    resolvedUnlisten = null;
-    if (fn) {
-      try {
-        fn();
-      } catch {
-        /* ignore */
-      }
-    }
-  };
-  unlistenBridge = detach;
-
-  listen<NativeBrowserState>("browser-state", (event) => {
-    if (tornDown || gen !== bridgeGeneration) return;
+  if (bridge) return bridge;
+  const registration = listen<NativeBrowserState>("browser-state", (event) => {
+    if (bridge !== registration) return;
     const state = event.payload;
     const targets = subscribers.get(state?.label ?? "");
     if (!targets) return;
     for (const fn of targets) fn(state);
-  })
-    .then((fn) => {
-      if (tornDown || gen !== bridgeGeneration) {
-        try {
-          fn();
-        } catch {
-          /* ignore */
-        }
-      } else {
-        resolvedUnlisten = fn;
-      }
-    })
-    .catch(() => {
-      if (unlistenBridge === detach) {
-        unlistenBridge = null;
-      }
-    });
+  });
+  bridge = registration;
+  return registration;
 }
 
 /**
@@ -129,25 +92,38 @@ function ensureGlobalListener() {
  * trên đường; lọc theo label ở đây khiến event mồ côi rơi vào hư không thay vì ghi đè
  * chrome của panel khác.
  */
-export function subscribeNativeState(label: string, onState: Subscriber): () => void {
+export function subscribeNativeState(label: string, onState: Subscriber, onError: (message: string) => void): () => void {
   let set = subscribers.get(label);
   if (!set) {
     set = new Set();
     subscribers.set(label, set);
   }
-  set.add(onState);
-  ensureGlobalListener();
+  let active = true;
+  let received = false;
+  const receive = (state: NativeBrowserState) => {
+    received = true;
+    onState(state);
+  };
+  set.add(receive);
+  // The first page can finish before attachment. Subscribe before reading, and
+  // never let a late snapshot replace a newer navigation event.
+  void ensureGlobalListener().then(async () => {
+    if (!active || received) return;
+    const state = await readNativeState(label);
+    if (active && !received) receive(state);
+  }).catch((error) => {
+    if (active && !received) onError(String(error));
+  });
 
   return () => {
-    const current = subscribers.get(label);
-    if (!current) return;
-    current.delete(onState);
+    if (!active) return;
+    active = false;
+    const current = subscribers.get(label)!;
+    current.delete(receive);
     if (current.size === 0) subscribers.delete(label);
-    if (subscribers.size === 0 && unlistenBridge) {
-      const detach = unlistenBridge;
-      unlistenBridge = null;
-      bridgeGeneration += 1;
-      detach();
+    if (subscribers.size === 0 && bridge) {
+      void bridge.then((detach) => detach()).catch(() => {});
+      bridge = null;
     }
   };
 }

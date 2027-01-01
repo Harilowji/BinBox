@@ -4,10 +4,11 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 import { useSessions } from "../store/sessions";
 import { writeClipboardText } from "../terminal/clipboard";
+import { sendTerminalCommand, snippetWriteArgs } from "./aiActions";
 import {
+  AiResponse,
   normalizeAiEndpoint,
   parseAiMessage,
-  stripThinkBlocks,
   type AiInlineToken,
   type AiTextBlock,
 } from "./aiMarkdown";
@@ -82,9 +83,9 @@ type LocalStreamEvent =
   | { event: "error"; message: string; timed_out: boolean };
 
 const DEFAULT_CONFIG: AiConfig = {
-  endpoint: "http://localhost:1234/v1",
+  endpoint: "http://127.0.0.1:1234/v1",
   apiKey: "",
-  model: "qwen/qwen3-14b",
+  model: "qwen/qwen3.5-9b",
   temperature: 0.2,
   reasoningEffort: "none",
 };
@@ -94,7 +95,7 @@ const WELCOME_MESSAGE = (): Message => ({
   role: "assistant",
   synthetic: true,
   content:
-    "Xin chào! Tôi là **BinBox AI Assistant** — Trợ lý không gian làm việc của bạn.\n\nTôi có thể giúp bạn:\n- 💻 **Sinh câu lệnh** và chạy thẳng vào Terminal BinBox với 1 click.\n- 📝 **Tạo mã nguồn** và lưu/mở trực tiếp vào Code Editor của BinBox.\n- 🔍 **Giải đáp** kiến trúc mã nguồn và sửa lỗi.\n\nMặc định sẵn sàng kết nối **LM Studio** (`http://localhost:1234/v1` · `qwen/qwen3-14b`).",
+    `Xin chào! Tôi là **BinBox AI Assistant** — Trợ lý không gian làm việc của bạn.\n\nTôi có thể giúp bạn:\n- 💻 **Sinh câu lệnh** và chạy thẳng vào Terminal BinBox với 1 click.\n- 📝 **Tạo mã nguồn** và lưu/mở trực tiếp vào Code Editor của BinBox.\n- 🔍 **Giải đáp** kiến trúc mã nguồn và sửa lỗi.\n\nMặc định sẵn sàng kết nối **LM Studio** (\`${DEFAULT_CONFIG.endpoint}\` · \`${DEFAULT_CONFIG.model}\`).`,
   timestamp: Date.now(),
 });
 
@@ -148,6 +149,7 @@ type MessageRowProps = {
   ranCmdId: string | null;
   savedFileId: string | null;
   savingBlockId: string | null;
+  savePending: boolean;
   saveFileName: string;
   saveError: string | null;
   saveOverwriteTarget: string | null;
@@ -166,6 +168,7 @@ const AiMessageRow = memo(function AiMessageRow({
   ranCmdId,
   savedFileId,
   savingBlockId,
+  savePending,
   saveFileName,
   saveError,
   saveOverwriteTarget,
@@ -209,6 +212,7 @@ const AiMessageRow = memo(function AiMessageRow({
                       type="button"
                       className="ai-action-btn"
                       title="Chạy lệnh trong Terminal"
+                      disabled={message.synthetic}
                       onClick={() => onRun(code, blockId)}
                     >
                       {ranCmdId === blockId ? <Check size={12} /> : <Play size={12} />}
@@ -218,6 +222,7 @@ const AiMessageRow = memo(function AiMessageRow({
                       type="button"
                       className="ai-action-btn"
                       title="Lưu thành file và mở trong Workspace"
+                      disabled={message.synthetic || savePending}
                       onClick={() => onOpenSave(code, blockId, lang)}
                     >
                       {savedFileId === blockId ? <Check size={12} /> : <FilePlus size={12} />}
@@ -233,12 +238,13 @@ const AiMessageRow = memo(function AiMessageRow({
                         type="text"
                         className="ai-save-input"
                         value={saveFileName}
+                        disabled={savePending}
                         placeholder="snippet.txt"
                         onChange={(e) => onChangeSaveName(e.target.value)}
                         onKeyDown={(e) => {
-                          if (e.key === "Enter") {
+                          if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                             e.preventDefault();
-                            onConfirmSave(Boolean(saveOverwriteTarget));
+                            if (!e.repeat && !saveOverwriteTarget) onConfirmSave();
                           } else if (e.key === "Escape") {
                             e.preventDefault();
                             onCancelSave();
@@ -248,11 +254,12 @@ const AiMessageRow = memo(function AiMessageRow({
                       <button
                         type="button"
                         className="ai-action-btn primary"
+                        disabled={savePending}
                         onClick={() => onConfirmSave(Boolean(saveOverwriteTarget))}
                       >
                         {saveOverwriteTarget ? "Overwrite" : "Save"}
                       </button>
-                      <button type="button" className="ai-action-btn" onClick={onCancelSave}>
+                      <button type="button" className="ai-action-btn" disabled={savePending} onClick={onCancelSave}>
                         Cancel
                       </button>
                     </div>
@@ -326,6 +333,8 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   const [saveFileName, setSaveFileName] = useState("");
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saveOverwriteTarget, setSaveOverwriteTarget] = useState<string | null>(null);
+  const [savePending, setSavePending] = useState(false);
+  const savePendingRef = useRef(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -333,7 +342,6 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   const mountedRef = useRef(true);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeRequestIdRef = useRef<string | null>(null);
-  const requestCancelledRef = useRef(false);
   const streamFlushFrameRef = useRef<number | null>(null);
   const feedbackTimersRef = useRef<Set<number>>(new Set());
 
@@ -345,13 +353,8 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     feedbackTimersRef.current.add(id);
   }, []);
 
-  const cancelActiveStream = useCallback((markCancelled: boolean) => {
-    if (markCancelled) requestCancelledRef.current = true;
-    const reqId = activeRequestIdRef.current;
+  const cancelActiveStream = useCallback(() => {
     activeRequestIdRef.current = null;
-    if (reqId && "__TAURI_INTERNALS__" in window) {
-      invoke("ai_local_chat_cancel", { requestId: reqId }).catch(() => {});
-    }
     abortControllerRef.current?.abort();
     abortControllerRef.current = null;
     if (streamFlushFrameRef.current !== null) {
@@ -364,7 +367,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      cancelActiveStream(false);
+      cancelActiveStream();
       for (const id of feedbackTimersRef.current) window.clearTimeout(id);
       feedbackTimersRef.current.clear();
     };
@@ -394,9 +397,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
   const handleSend = async (userPrompt?: string) => {
     const textToSend = (userPrompt ?? input).trim();
-    if (!textToSend || loading) return;
-
-    if (!userPrompt) setInput("");
+    if (!textToSend || loading || activeRequestIdRef.current) return;
 
     const normalized = normalizeAiEndpoint(config.endpoint);
     if (!normalized.ok) {
@@ -410,6 +411,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       return;
     }
 
+    if (!userPrompt) setInput("");
     const userMsg: Message = {
       id: `msg_${Date.now()}_u`,
       role: "user",
@@ -425,7 +427,6 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     const assistantMsgId = `msg_${Date.now()}_a`;
     appendMessage(userMsg);
     setLoading(true);
-    requestCancelledRef.current = false;
     activeRequestIdRef.current = reqId;
 
     const payloadObj: Record<string, unknown> = {
@@ -447,99 +448,43 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
     }
     const bodyJson = JSON.stringify(payloadObj);
 
-    let rawAccum = "";
-    let sseBuffer = "";
-    let rawJsonFallback = "";
-    let receivedSse = false;
+    const response = new AiResponse();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    let timedOut = false;
+    let timer: number;
+    const resetTimer = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, 90_000);
+    };
+    resetTimer();
 
-    const flushVisible = () => {
-      streamFlushFrameRef.current = null;
+    const showReply = (visible: string, synthetic: boolean) => {
       if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
-      const visible = stripThinkBlocks(rawAccum);
       if (!visible) return;
       setMessages((prev) => {
         if (!prev.some((m) => m.id === assistantMsgId)) {
           return [
             ...prev,
-            { id: assistantMsgId, role: "assistant" as const, content: visible, timestamp: Date.now() },
+            { id: assistantMsgId, role: "assistant" as const, content: visible, synthetic, timestamp: Date.now() },
           ].slice(-MAX_AI_MESSAGES);
         }
-        return prev.map((m) => (m.id === assistantMsgId ? { ...m, content: visible } : m));
+        return prev.map((m) => (m.id === assistantMsgId ? { ...m, content: visible, synthetic } : m));
       });
     };
 
-    const scheduleFlush = () => {
+    const consumeRawChunk = (chunk: string) => {
+      resetTimer();
+      response.push(chunk);
       if (streamFlushFrameRef.current === null) {
-        streamFlushFrameRef.current = window.requestAnimationFrame(flushVisible);
+        streamFlushFrameRef.current = window.requestAnimationFrame(() => {
+          streamFlushFrameRef.current = null;
+          showReply(response.visible(), true);
+        });
       }
-    };
-
-    const consumeRawChunk = (chunkText: string) => {
-      rawJsonFallback += chunkText;
-      sseBuffer += chunkText;
-      const lines = sseBuffer.split(/\r?\n/);
-      sseBuffer = lines.pop() ?? "";
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || line.startsWith(":")) continue;
-        if (!line.startsWith("data:")) continue;
-        receivedSse = true;
-        const dataStr = line.slice(5).trim();
-        if (dataStr === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(dataStr);
-          if (parsed?.error?.message) {
-            throw new Error(String(parsed.error.message));
-          }
-          const delta =
-            parsed?.choices?.[0]?.delta?.content ??
-            parsed?.choices?.[0]?.message?.content ??
-            "";
-          if (typeof delta === "string" && delta.length > 0) {
-            rawAccum += delta;
-            scheduleFlush();
-          }
-        } catch (parseErr) {
-          if (parseErr instanceof Error && !parseErr.message.includes("JSON")) {
-            throw parseErr;
-          }
-        }
-      }
-    };
-
-    const finalizeResponse = () => {
-      if (sseBuffer.trim()) {
-        consumeRawChunk("\n");
-      }
-      // Nếu server trả JSON không phải SSE (non-streaming), trích xuất từ choices[0].message.content.
-      if (!receivedSse && !rawAccum && rawJsonFallback.trim()) {
-        try {
-          const parsed = JSON.parse(rawJsonFallback.trim());
-          if (parsed?.error?.message) {
-            throw new Error(String(parsed.error.message));
-          }
-          const full = parsed?.choices?.[0]?.message?.content;
-          if (typeof full === "string") rawAccum = full;
-        } catch (e) {
-          if (e instanceof Error && !e.message.includes("JSON")) throw e;
-        }
-      }
-      if (streamFlushFrameRef.current !== null) {
-        window.cancelAnimationFrame(streamFlushFrameRef.current);
-        streamFlushFrameRef.current = null;
-      }
-      if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
-      const finalText =
-        stripThinkBlocks(rawAccum).trim() || "Không nhận được phản hồi từ mô hình AI.";
-      setMessages((prev) => {
-        if (!prev.some((m) => m.id === assistantMsgId)) {
-          return [
-            ...prev,
-            { id: assistantMsgId, role: "assistant" as const, content: finalText, timestamp: Date.now() },
-          ].slice(-MAX_AI_MESSAGES);
-        }
-        return prev.map((m) => (m.id === assistantMsgId ? { ...m, content: finalText } : m));
-      });
     };
 
     try {
@@ -552,26 +497,30 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       if (useRustLocalProxy) {
         await new Promise<void>((resolve, reject) => {
           const channel = new Channel<LocalStreamEvent>();
+          const cancel = () => {
+            invoke("ai_local_chat_cancel", { requestId: reqId }).catch(() => {});
+            reject(new Error("Aborted"));
+          };
+          controller.signal.addEventListener("abort", cancel, { once: true });
           channel.onmessage = (ev) => {
-            if (!mountedRef.current || activeRequestIdRef.current !== reqId) {
-              resolve();
-              return;
-            }
+            if (controller.signal.aborted || response.done || activeRequestIdRef.current !== reqId) return;
             if (ev.event === "chunk") {
               try {
                 consumeRawChunk(ev.data);
+                if (response.done) resolve();
               } catch (err) {
                 reject(err);
               }
-            } else if (ev.event === "done") {
-              resolve();
-            } else if (ev.event === "cancelled") {
-              requestCancelledRef.current = true;
-              resolve();
-            } else if (ev.event === "error") {
-              const err = new Error(ev.message) as Error & { timedOut?: boolean };
-              err.timedOut = ev.timed_out;
-              reject(err);
+            } else if (ev.event === "status") {
+              resetTimer();
+            } else {
+              controller.signal.removeEventListener("abort", cancel);
+              if (ev.event === "error") {
+                timedOut = ev.timed_out;
+                reject(new Error(ev.message));
+              } else if (ev.event === "cancelled") {
+                reject(new Error("Đã hủy yêu cầu hiện tại."));
+              } else resolve();
             }
           };
 
@@ -585,24 +534,6 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
           }).catch(reject);
         });
       } else {
-        abortControllerRef.current?.abort();
-        const controller = new AbortController();
-        abortControllerRef.current = controller;
-        let timedOut = false;
-        const timeoutMs = 90_000;
-        let timer = window.setTimeout(() => {
-          timedOut = true;
-          controller.abort();
-        }, timeoutMs);
-        const resetTimer = () => {
-          window.clearTimeout(timer);
-          timer = window.setTimeout(() => {
-            timedOut = true;
-            controller.abort();
-          }, timeoutMs);
-        };
-
-        try {
           const hasApiKey = Boolean(config.apiKey.trim());
           const res = await fetch(normalized.url, {
             method: "POST",
@@ -621,60 +552,25 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
           }
           if (res.body) {
             const reader = res.body.getReader();
-            const decoder = new TextDecoder();
-            while (true) {
+            const decoder = new TextDecoder("utf-8", { fatal: true });
+            while (!response.done) {
               const { value, done } = await reader.read();
               if (done) break;
-              resetTimer();
               consumeRawChunk(decoder.decode(value, { stream: true }));
             }
-            const tail = decoder.decode();
-            if (tail) consumeRawChunk(tail);
+            if (!response.done) consumeRawChunk(decoder.decode());
           } else {
             consumeRawChunk(await res.text());
           }
-        } catch (fetchErr: any) {
-          if (timedOut) {
-            const err = new Error("Quá thời gian chờ phản hồi từ AI Endpoint (90s).") as Error & {
-              timedOut?: boolean;
-            };
-            err.timedOut = true;
-            throw err;
-          }
-          throw fetchErr;
-        } finally {
-          window.clearTimeout(timer);
-          if (abortControllerRef.current === controller) abortControllerRef.current = null;
-        }
       }
 
       if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
-      if (requestCancelledRef.current) {
-        appendMessage({
-          id: `msg_${Date.now()}_cancel`,
-          role: "assistant",
-          synthetic: true,
-          content: "⏹️ Đã hủy yêu cầu hiện tại.",
-          timestamp: Date.now(),
-        });
-        return;
-      }
-
-      finalizeResponse();
+      const finalText = response.finish();
+      showReply(finalText || "Không nhận được phản hồi từ mô hình AI.", !finalText);
     } catch (err: any) {
       if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
-      if (requestCancelledRef.current && !err?.timedOut) {
-        appendMessage({
-          id: `msg_${Date.now()}_cancel`,
-          role: "assistant",
-          synthetic: true,
-          content: "⏹️ Đã hủy yêu cầu hiện tại.",
-          timestamp: Date.now(),
-        });
-        return;
-      }
-      const msg = err?.timedOut
-        ? `⏱️ ${err.message || "Hết thời gian chờ phản hồi từ AI server."}`
+      const msg = timedOut
+        ? "Quá thời gian chờ phản hồi từ AI Endpoint (90s)."
         : `⚠️ Không thể kết nối tới AI Endpoint (${normalized.url}): ${err?.message || String(err)}.\n\nKiểm tra lại LM Studio / Ollama đang chạy và tên model trong **AI Settings**.`;
       appendMessage({
         id: `msg_${Date.now()}_err`,
@@ -684,43 +580,32 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
         timestamp: Date.now(),
       });
     } finally {
+      window.clearTimeout(timer!);
+      // Also stop a keep-alive response after [DONE] or a malformed SSE event.
+      controller.abort();
       if (mountedRef.current && activeRequestIdRef.current === reqId) {
-        activeRequestIdRef.current = null;
+        cancelActiveStream();
         setLoading(false);
       }
     }
   };
 
   const handleCancelRequest = () => {
-    cancelActiveStream(true);
+    if (!activeRequestIdRef.current) return;
+    cancelActiveStream();
     setLoading(false);
+    appendMessage({
+      id: `msg_${Date.now()}_cancel`,
+      role: "assistant",
+      synthetic: true,
+      content: "Đã hủy yêu cầu hiện tại.",
+      timestamp: Date.now(),
+    });
   };
 
   const runCommandInTerminal = useCallback(
     (cmd: string, btnId: string) => {
-      const cleanCmd = cmd.trim();
-      if (!cleanCmd) return;
-
-      const sessions = useSessions.getState();
-      const activeWs = sessions.workspaces.find((w) => w.id === sessions.activeWorkspaceId);
-      const activePanels = activeWs?.panels ?? sessions.panels;
-      const isTerm = (p?: { type?: string }) => !!p && (p.type === undefined || p.type === "terminal");
-
-      // Ưu tiên terminal được focus gần nhất (vì click vào nút trong AiPanel vừa chuyển `focused` sang AiPanel).
-      const lastTerm = sessions.lastFocusedTerminalKey
-        ? activePanels.find((p) => p.key === sessions.lastFocusedTerminalKey && isTerm(p))
-        : undefined;
-      const targetTerm = lastTerm ?? activePanels.find((p) => isTerm(p));
-
-      const targetKey = targetTerm?.key ?? sessions.split("row", { type: "terminal" }, panelKey);
-      if (targetKey) {
-        window.dispatchEvent(
-          new CustomEvent("binbox:run-command", {
-            detail: { cmd: cleanCmd, panelKey: targetKey },
-          }),
-        );
-      }
-
+      if (!sendTerminalCommand(useSessions.getState(), panelKey, cmd)) return;
       setRanCmdId(btnId);
       scheduleFeedback(() => setRanCmdId(null), 2000);
     },
@@ -740,28 +625,15 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
 
   const confirmSaveSnippet = useCallback(
     async (forceOverwrite = false) => {
-      if (!savingBlock) return;
-      const trimmedName = saveFileName.trim();
-      if (!trimmedName) {
+      if (!savingBlock || savePendingRef.current) return;
+      if (!saveFileName.trim()) {
         setSaveError("Vui lòng nhập tên tệp.");
         return;
       }
-      const hasParentTraversal = /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmedName);
-      const hasDriveRelative = /^[a-zA-Z]:(?![\\/])/.test(trimmedName);
-      const hasAds = trimmedName.slice(/^[a-zA-Z]:[\\/]/.test(trimmedName) ? 2 : 0).includes(":");
-      if (
-        hasParentTraversal ||
-        hasDriveRelative ||
-        hasAds ||
-        /^(\\\\|\/\/)/.test(trimmedName) ||
-        /[\x00-\x1f]/.test(trimmedName)
-      ) {
-        setSaveError("Tên hoặc đường dẫn tệp không hợp lệ.");
-        return;
-      }
-
+      savePendingRef.current = true;
+      setSavePending(true);
+      let targetPath = "";
       try {
-        // Ưu tiên thư mục làm việc của terminal/explorer gần nhất trong workspace thay vì process CWD.
         const sessions = useSessions.getState();
         const activePanels = sessions.panels;
         const lastTerm = sessions.lastFocusedTerminalKey
@@ -774,45 +646,42 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
           "";
 
         const baseDir = panelBaseCwd || (await invoke<string>("fs_cwd").catch(() => ""));
-        const isAbsolute = /^[a-zA-Z]:[\\/]/.test(trimmedName);
-        if (!isAbsolute && !baseDir) {
+        if (!/^[a-zA-Z]:[\\/]/.test(saveFileName.trim()) && !baseDir) {
           setSaveError("Không xác định được thư mục làm việc hiện tại. Vui lòng nhập đường dẫn đầy đủ.");
           return;
         }
-        const sep = baseDir.includes("\\") ? "\\" : "/";
-        const normalizedBase = baseDir.replace(/[/\\]+$/, "");
-        const normalizedRel = trimmedName.replace(/^[/\\]+/, "").replace(/[/\\]+/g, sep);
-        const filePath = isAbsolute ? trimmedName.replace(/[/\\]+/g, "\\") : `${normalizedBase}${sep}${normalizedRel}`;
+        const args = snippetWriteArgs(
+          saveFileName,
+          baseDir,
+          savingBlock.code,
+          forceOverwrite ? saveOverwriteTarget : null,
+        );
+        targetPath = args.path;
 
-        // Kiểm tra file tồn tại để tránh ghi đè âm thầm.
-        if (!forceOverwrite) {
-          const exists = await invoke("fs_stat", { path: filePath })
-            .then(() => true)
-            .catch(() => false);
-          if (!mountedRef.current) return;
-          if (exists) {
-            setSaveOverwriteTarget(filePath);
-            setSaveError(null);
-            return;
-          }
-        }
-
-        await invoke("fs_write_text", { path: filePath, content: savingBlock.code });
+        await invoke("fs_write_text", args);
         if (!mountedRef.current) return;
-        useSessions.getState().openPreview(filePath, "row");
+        useSessions.getState().openPreview(args.path, "row");
         const savedId = savingBlock.id;
         setSavingBlock(null);
         setSaveError(null);
         setSaveOverwriteTarget(null);
         setSavedFileId(savedId);
         scheduleFeedback(() => setSavedFileId(null), 2500);
-      } catch (e: any) {
-        if (mountedRef.current) {
-          setSaveError(`Lỗi khi lưu file: ${e?.message || String(e)}`);
+      } catch (e: unknown) {
+        if (!mountedRef.current) return;
+        const msg = e instanceof Error ? e.message : String(e);
+        if (msg === "FILE_EXISTS" && targetPath) {
+          setSaveOverwriteTarget(targetPath);
+          setSaveError(null);
+          return;
         }
+        setSaveError(msg.startsWith("Tên ") || msg.startsWith("Thư mục ") ? msg : `Lỗi khi lưu file: ${msg}`);
+      } finally {
+        savePendingRef.current = false;
+        if (mountedRef.current) setSavePending(false);
       }
     },
-    [savingBlock, saveFileName, scheduleFeedback],
+    [savingBlock, saveFileName, saveOverwriteTarget, scheduleFeedback],
   );
 
   const copyToClipboard = useCallback(
@@ -862,7 +731,8 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       label: "Clear chat",
       icon: <Trash2 size={13} />,
       onClick: () => {
-        cancelActiveStream(false);
+        cancelActiveStream();
+        handleCancelSave();
         setLoading(false);
         setMessages([
           {
@@ -912,7 +782,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
               id={`ai-ep-${panelKey}`}
               type="text"
               value={config.endpoint}
-              placeholder="http://localhost:1234/v1"
+              placeholder={DEFAULT_CONFIG.endpoint}
               onChange={(e) => setConfig((c) => ({ ...c, endpoint: e.target.value }))}
             />
           </div>
@@ -922,7 +792,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
               id={`ai-model-${panelKey}`}
               type="text"
               value={config.model}
-              placeholder="qwen/qwen3-14b"
+              placeholder={DEFAULT_CONFIG.model}
               onChange={(e) => setConfig((c) => ({ ...c, model: e.target.value }))}
             />
           </div>
@@ -999,6 +869,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
               ranCmdId={ranCmdId}
               savedFileId={savedFileId}
               savingBlockId={savingBlock?.id ?? null}
+              savePending={savePending}
               saveFileName={saveFileName}
               saveError={saveError}
               saveOverwriteTarget={saveOverwriteTarget}
@@ -1048,7 +919,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void handleSend();
               }

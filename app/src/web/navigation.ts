@@ -24,29 +24,26 @@ export function moveWebHistory(
   return { history: { ...history, index }, target: history.entries[index] };
 }
 
+/** Stored panel URLs and WebView2 events are URLs, never search terms. */
+export function webUrl(raw = ""): string {
+  if (!/^https?:\/\//i.test(raw) || /[\x00-\x1f\x7f]/.test(raw)) return "";
+  try {
+    return new URL(raw).href;
+  } catch {
+    return "";
+  }
+}
+
 /** Chỉ cho phép web URL; localhost mặc định HTTP, tên miền thường mặc định HTTPS. */
 export function normalizeWebInput(raw: string): string {
   const value = raw.trim();
   if (!value) return "";
 
-  if (/^https?:\/\//i.test(value)) {
-    try {
-      const url = new URL(value);
-      return url.protocol === "http:" || url.protocol === "https:" ? url.href : "";
-    } catch {
-      return "";
-    }
-  }
+  if (/^https?:\/\//i.test(value)) return webUrl(value);
 
-  const local = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?(?:\/.*)?$/i.test(value);
-  const domain = /^(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,}(?::\d{1,5})?(?:\/.*)?$/iu.test(value);
-  if (local || domain) {
-    try {
-      return new URL((local ? "http://" : "https://") + value).href;
-    } catch {
-      return "";
-    }
-  }
+  const local = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?::\d{1,5})?(?:[/?#].*)?$/i.test(value);
+  const domain = /^(?:[\p{L}\p{N}-]+\.)+[\p{L}]{2,}(?::\d{1,5})?(?:[/?#].*)?$/iu.test(value);
+  if (local || domain) return webUrl((local ? "http://" : "https://") + value);
 
   return "https://duckduckgo.com/?q=" + encodeURIComponent(value);
 }

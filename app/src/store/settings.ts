@@ -46,12 +46,23 @@ interface BackgroundStore {
 
 const BG_SETTINGS_KEY = "binbox:background-settings";
 
+export function normalizeBackground(value: unknown): BackgroundSettings {
+  const bg = { ...DEFAULT_BACKGROUND_SETTINGS };
+  if (!value || typeof value !== "object") return bg;
+  const { mode, customImagePath, dimOpacity, blurRadius, weSyncColors } = value as Record<string, unknown>;
+  if (mode === "custom_image" || mode === "wallpaper_engine") bg.mode = mode;
+  if (typeof customImagePath === "string") bg.customImagePath = customImagePath;
+  if (typeof weSyncColors === "boolean") bg.weSyncColors = weSyncColors;
+  if (typeof dimOpacity === "number" && Number.isFinite(dimOpacity)) bg.dimOpacity = Math.min(0.9, Math.max(0, dimOpacity));
+  if (typeof blurRadius === "number" && Number.isFinite(blurRadius)) bg.blurRadius = Math.min(20, Math.max(0, Math.round(blurRadius)));
+  return bg;
+}
+
 function loadSavedSettings(): BackgroundSettings {
   try {
     const raw = typeof window !== "undefined" ? localStorage.getItem(BG_SETTINGS_KEY) : null;
     if (raw) {
-      const parsed = JSON.parse(raw);
-      return { ...DEFAULT_BACKGROUND_SETTINGS, ...parsed };
+      return normalizeBackground(JSON.parse(raw));
     }
   } catch {}
   return DEFAULT_BACKGROUND_SETTINGS;
@@ -125,10 +136,7 @@ export const useBackgroundStore = create<BackgroundStore>((set) => ({
 
   restoreBackground: (saved) =>
     set((state) => {
-      const next = {
-        ...state.background,
-        ...saved,
-      };
+      const next = normalizeBackground({ ...state.background, ...saved });
       saveSettings(next);
       return { background: next };
     }),

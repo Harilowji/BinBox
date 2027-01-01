@@ -135,18 +135,25 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
   // báo lên. Giữ `current` qua ref để đổi URL không hủy/đăng ký lại listener toàn cục.
   useEffect(() => {
     if (!nativeLabel) return;
-    return subscribeNativeState(nativeLabel, (state) => {
-      setNative(state);
-      if (state.loading) {
-        setLoadState("loading");
-      } else {
+    return subscribeNativeState(
+      nativeLabel,
+      (state) => {
+        setNative(state);
+        if (state.loading) {
+          setLoadState("loading");
+        } else {
+          clearLoadTimer();
+          setLoadState("ready");
+        }
+        if (state.url && state.url !== currentRef.current) {
+          updatePanel(panelKey, { url: state.url });
+        }
+      },
+      () => {
         clearLoadTimer();
-        setLoadState("ready");
-      }
-      if (state.url && state.url !== currentRef.current) {
-        updatePanel(panelKey, { url: state.url });
-      }
-    });
+        setNativeState("failed");
+      },
+    );
   }, [nativeLabel, panelKey, updatePanel, clearLoadTimer]);
 
   const openExternal = (

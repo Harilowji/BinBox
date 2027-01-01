@@ -165,7 +165,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
     const diskContent =
       fileEolRef.current === "\r\n" ? saveNormalized.replace(/\n/g, "\r\n") : saveNormalized;
     setSaveStatus("saving");
-    invoke("fs_write_text", { path: savePath, content: diskContent })
+    invoke("fs_write_text", { path: savePath, content: diskContent, overwrite: true })
       .then(() => {
         if (!mountedRef.current || currentPathRef.current !== savePath) return;
         setContent(saveNormalized);
