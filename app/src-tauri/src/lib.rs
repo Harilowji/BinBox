@@ -1,6 +1,6 @@
 pub mod ai_proxy;
 mod audio;
-mod browser;
+pub mod browser;
 pub mod fs_cmd;
 pub mod pty;
 pub mod storage;
@@ -38,28 +38,33 @@ async fn pty_spawn(
         .spawn(shell, cwd, rows, cols, on_data, FLUSH_MS)
         .map_err(|e| e.to_string())?;
 
-    // Ghi nối, không ghi đè: số **lần** spawn mới là thứ nói được panel có bị dựng lại hay
-    // không. Đếm shell đang sống thì không phân biệt nổi — shell bị kill rồi spawn lại vẫn
-    // ra đúng bằng số panel.
-    let log_path = std::env::temp_dir().join("pty_spawn.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
-        use std::io::Write;
-        let _ = writeln!(f, "spawned id={id} rows={rows} cols={cols}");
+    // Only write spawn trace logs when explicitly enabled via NONAME_PTY_LOG so normal
+    // production runs do not append unbounded log files to %TEMP%.
+    if let Ok(log_path) = std::env::var("NONAME_PTY_LOG") {
+        if !log_path.trim().is_empty() {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+                use std::io::Write;
+                let _ = writeln!(f, "spawned id={id} rows={rows} cols={cols}");
+            }
+        }
     }
 
-    // Hook đo đạc: gõ sẵn một lệnh vào session đầu tiên.
-    // Chỉ bật khi có biến môi trường, nên không ảnh hưởng lúc chạy bình thường.
-    // Cần nó vì tiêu chí B7 phải đổ 47,7 MB mà không có ai ngồi gõ.
-    if let Ok(cmd) = std::env::var("NONAME_BOOT_CMD") {
-        let handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(3500));
-            if let Some(mgr) = handle.try_state::<PtyManager>() {
-                let _ = mgr.write(id, cmd.as_bytes());
-                let _ = mgr.write(id, b"\r\n");
-            }
-        });
+    // Hook đo đạc: chỉ bật trong bản debug khi có biến môi trường và chỉ chạy trên session đầu tiên.
+    #[cfg(debug_assertions)]
+    if id == 0 {
+        if let Ok(cmd) = std::env::var("NONAME_BOOT_CMD") {
+            let handle = app.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(3500));
+                if let Some(mgr) = handle.try_state::<PtyManager>() {
+                    let _ = mgr.write(id, cmd.as_bytes());
+                    let _ = mgr.write(id, b"\r\n");
+                }
+            });
+        }
     }
+    #[cfg(not(debug_assertions))]
+    let _ = app;
 
     Ok(id)
 }
@@ -97,7 +102,7 @@ fn boot_panels() -> u32 {
     std::env::var("NONAME_PANELS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .filter(|n| *n >= 1 && *n <= 16)
+        .filter(|n| (1..=16).contains(n))
         .unwrap_or(1)
 }
 
@@ -121,17 +126,37 @@ fn theme_report(app: tauri::AppHandle, report: serde_json::Value) {
     }
 }
 
-/// Ghi lỗi runtime của frontend ra đĩa.
-///
-/// Bản release của WebView2 không mở được devtools, nên một lỗi JS lúc khởi động chỉ
-/// biểu hiện ra ngoài dưới dạng "cửa sổ trắng, không có shell nào" — không đủ để lần ra
-/// nguyên nhân. Ghi ra file là cách rẻ nhất để lỗi đó nói được nó là lỗi gì.
+const MAX_FRONTEND_ERROR_BYTES: usize = 4096;
+const MAX_FRONTEND_LOG_BYTES: u64 = 512 * 1024;
+
+/// Ghi lỗi runtime của frontend ra đĩa (giới hạn dung lượng để không phình `%TEMP%`).
 #[tauri::command]
-fn frontend_error(message: String) {
+fn frontend_error(app: tauri::AppHandle, message: String) {
     use std::io::Write;
-    let path = std::env::temp_dir().join("noname_frontend_error.log");
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "{message}");
+    let safe_msg: String = message
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(MAX_FRONTEND_ERROR_BYTES)
+        .collect();
+    let dir = app
+        .path()
+        .app_log_dir()
+        .or_else(|_| app.path().app_config_dir())
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("frontend_error.log");
+    let truncate = std::fs::metadata(&path)
+        .map(|m| m.len() >= MAX_FRONTEND_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut f) = opts.open(&path) {
+        let _ = writeln!(f, "{safe_msg}");
     }
 }
 
@@ -163,6 +188,8 @@ fn app_window_set_vibrancy(
             let _ = window_vibrancy::clear_acrylic(&window);
         }
     }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, enabled, dark);
     Ok(())
 }
 
@@ -291,7 +318,9 @@ fn install_webview_shortcuts(window: &tauri::WebviewWindow) {
                 unsafe { args.SetHandled(true)? };
             }
 
-            Ok(())
+            #[cfg(not(target_os = "windows"))]
+    let _ = (window, enabled, dark);
+    Ok(())
         }));
 
         let mut token = 0;
@@ -319,12 +348,14 @@ pub fn run() {
                 {
                     install_webview_shortcuts(&win);
                     // Áp dụng Mica / Acrylic blur cho Windows 11/10
-                    if let Err(_) = window_vibrancy::apply_mica(&win, Some(true)) {
+                    if window_vibrancy::apply_mica(&win, Some(true)).is_err() {
                         let _ = window_vibrancy::apply_acrylic(&win, Some((16, 18, 24, 120)));
                     }
                 }
             }
-            Ok(())
+            #[cfg(not(target_os = "windows"))]
+    let _ = (window, enabled, dark);
+    Ok(())
         })
         .on_window_event(|window, event| {
             // Browser overlay cũng là cửa sổ top-level, nên mọi nhánh ở đây phải hỏi
@@ -427,9 +458,12 @@ pub fn run() {
         });
 }
 
-/// Dọn sạch toàn bộ PTY session (cả cây tiến trình con), file watcher và Wallpaper Engine watcher.
-/// Idempotent across window destruction and application exit.
+/// Dọn sạch toàn bộ PTY session (cả cây tiến trình con), AI stream, file watcher,
+/// Wallpaper Engine watcher và luồng audio/media. Idempotent across window destruction and exit.
 fn cleanup_app_resources(app: &tauri::AppHandle) {
+    if let Some(ai) = app.try_state::<ai_proxy::AiStreamRegistry>() {
+        ai.cancel_all();
+    }
     if let Some(mgr) = app.try_state::<PtyManager>() {
         mgr.kill_all_sync();
     }
@@ -439,4 +473,5 @@ fn cleanup_app_resources(app: &tauri::AppHandle) {
     if let Some(we) = app.try_state::<wallpaper_engine::WeManager>() {
         we.shutdown();
     }
+    audio::shutdown();
 }

@@ -162,7 +162,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
     invoke("fs_open_external", { path: target }).catch(() => {});
   };
 
-  const failNative = (message: string) => {
+  const failNative = useCallback((message: string) => {
     setNativeState("failed");
     setNativeLabel(null);
     setNative(null);
@@ -170,7 +170,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
     invoke("frontend_error", { message: `native browser fell back to iframe: ${message}` }).catch(
       () => {},
     );
-  };
+  }, []);
 
   /** Bật lại native cho panel đã nhường chỗ; panel khác sẽ bị park nếu pool lại đầy. */
   const resumeNative = () => {
@@ -179,13 +179,13 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
   };
 
   /** Reload thật khi có native, bump nonce để dựng lại iframe khi không có. */
-  const reloadCurrent = () => {
+  const reloadCurrent = useCallback(() => {
     if (nativeReady && nativeLabel) {
       reloadNative(nativeLabel).catch((error) => failNative(String(error)));
       return;
     }
     setNonce((value) => value + 1);
-  };
+  }, [nativeReady, nativeLabel, failNative]);
 
   // Giữ trần số overlay: panel ít dùng nhất nhường chỗ cho panel vừa mở, và nó chỉ
   // rơi về iframe chứ không mất URL. Không có bước này thì mở bao nhiêu Browser panel
@@ -199,7 +199,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
       pendingNav.current = null;
       clearLoadTimer();
       setLoadState("idle");
-    });
+    }, useSessions.getState().focused);
     return () => releaseSurfaceSlot(panelKey);
   }, [panelKey, wantsSurface, current, clearLoadTimer]);
 
@@ -221,8 +221,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
     return safeListen<string>("browser-failed", (event) => {
       if (event.payload === nativeLabel) failNative("the page process stopped responding");
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nativeLabel]);
+  }, [nativeLabel, failNative]);
 
   useEffect(() => {
     // WebView2 bắt F5 ở tầng native trước cả document, đặc biệt khi focus nằm trong
@@ -243,8 +242,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
       disposeShortcut();
       window.removeEventListener("binbox:web-reload", onFallbackReload);
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [panelKey, nativeReady, nativeLabel]);
+  }, [panelKey, reloadCurrent]);
 
   const commit = (next: string, pushHistory = true) => {
     const normalized = normalizeWebInput(next);
@@ -270,7 +268,7 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
 
     if (nativeState === "parked") {
       setNativeState("starting");
-      pendingNav.current = normalized;
+      pendingNav.current = null;
       if (normalized !== current) updatePanel(panelKey, { url: normalized });
       return;
     }
@@ -382,9 +380,6 @@ export function WebPanel({ panelKey, url, suppressed = false }: Props) {
                   pendingNav.current = null;
                   if (pending) {
                     navigateNative(label, pending).catch((error) => failNative(String(error)));
-                  } else {
-                    clearLoadTimer();
-                    setLoadState("ready");
                   }
                 }}
                 onError={failNative}

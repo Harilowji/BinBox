@@ -19,6 +19,7 @@ import {
 export type PtyState = "starting" | "running" | "exited" | "error";
 
 const HIDDEN_WEBGL_RELEASE_MS = 700;
+const MAX_QUEUED_COMMANDS_PER_PANEL = 20;
 const mountedPtyPanels = new Set<string>();
 const queuedPanelCommands = new Map<string, string[]>();
 
@@ -29,8 +30,11 @@ if (typeof window !== "undefined") {
     const cmd = custom.detail?.cmd;
     if (!key || !cmd || mountedPtyPanels.has(key)) return;
     const existing = queuedPanelCommands.get(key) ?? [];
-    existing.push(cmd);
-    queuedPanelCommands.set(key, existing);
+    if (existing.length < MAX_QUEUED_COMMANDS_PER_PANEL) {
+      existing.push(cmd);
+      queuedPanelCommands.set(key, existing);
+    }
+    e.preventDefault();
   });
 }
 const IMAGE_PROTOCOL_MARKERS = [
@@ -261,7 +265,9 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     // SIXEL hoặc iTerm image, nhưng vẫn xếp hàng đúng thứ tự chunk trong lúc addon tải.
     const imageProtocolStates = IMAGE_PROTOCOL_MARKERS.map(() => 0);
     let imageAddonPromise: Promise<void> | null = null;
+    let imageAddonPending = false;
     let outputChain = Promise.resolve();
+    let chainPendingCount = 0;
     const writeOutput = (data: Uint8Array) => new Promise<void>((resolve) => {
       if (disposed) {
         resolve();
@@ -320,6 +326,7 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
           return;
         }
         if (!imageAddonPromise && containsImageProtocol(data, imageProtocolStates)) {
+          imageAddonPending = true;
           imageAddonPromise = import("@xterm/addon-image")
             .then(({ ImageAddon }) => {
               if (disposed) return;
@@ -332,15 +339,22 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
             })
             .catch(() => {
               // Text output remains available when inline-image support cannot be loaded.
+            })
+            .finally(() => {
+              imageAddonPending = false;
             });
         }
 
-        if (imageAddonPromise) {
-          // Từ chunk ảnh đầu tiên trở đi giữ một hàng đợi nhỏ để không chunk text nào
-          // vượt qua chunk đang chờ addon tải xong.
+        if (imageAddonPending || chainPendingCount > 0) {
+          // Chỉ giữ hàng đợi tuần tự trong lúc addon đang nạp hoặc chuỗi chờ còn chunk;
+          // khi addon đã xong và chuỗi rỗng thì quay về đường ghi trực tiếp (0 Promise/chunk).
+          chainPendingCount += 1;
           outputChain = outputChain
             .then(() => imageAddonPromise)
-            .then(() => writeOutput(data));
+            .then(() => writeOutput(data))
+            .finally(() => {
+              chainPendingCount = Math.max(0, chainPendingCount - 1);
+            });
         } else {
           void writeOutput(data);
         }
@@ -617,10 +631,12 @@ export function usePty(host: React.RefObject<HTMLDivElement | null>, opts: PtyOp
     });
 
     const onRunCommand = (e: Event) => {
+      if (disposed) return;
       const custom = e as CustomEvent<{ cmd: string; panelKey?: string }>;
       if (!custom.detail?.cmd) return;
       if (custom.detail.panelKey && custom.detail.panelKey !== panelKeyRef.current) return;
       if (!custom.detail.panelKey && !panelVisibleRef.current) return;
+      e.preventDefault();
       const cmdBytes = encodeRunCommand(custom.detail.cmd);
       for (let i = 0; i < cmdBytes.length; i++) pendingIn.push(cmdBytes[i]);
       flush();

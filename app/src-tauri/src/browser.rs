@@ -33,20 +33,89 @@ pub struct ShapeHole {
     pub radius: i32,
 }
 
-/// Chỉ http/https được phép tới WebView2. `javascript:`, `file:`, `data:` bị chặn ở đây
-/// chứ không chỉ ở frontend — backend là ranh giới tin cậy cuối cùng.
-fn check_web_url(url: &str) -> Result<(), String> {
-    let lowered = url.trim().to_ascii_lowercase();
-    if lowered.starts_with("http://") || lowered.starts_with("https://") {
-        Ok(())
-    } else {
-        Err(format!("blocked non-web url: {url}"))
+const MAX_SHAPE_HOLES: usize = 64;
+
+/// Every native browser overlay uses a `browser-` prefix. Reject `"main"` or arbitrary labels
+/// so browser IPC commands can never navigate, reshape, or attach handlers onto the main shell.
+pub fn validate_browser_label(label: &str) -> Result<(), String> {
+    let suffix = label
+        .strip_prefix("browser-")
+        .ok_or_else(|| format!("blocked non-browser window label: {label}"))?;
+    if suffix.is_empty()
+        || suffix.len() > 140
+        || !suffix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(format!("invalid native browser window label: {label}"));
     }
+    Ok(())
+}
+
+/// Chỉ http/https được phép tới WebView2. `javascript:`, `file:`, `data:` và host nội bộ
+/// của Tauri bị chặn ở đây chứ không chỉ ở frontend — backend là ranh giới tin cậy cuối cùng.
+pub fn check_web_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return Err("blocked empty or control-character url".to_string());
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if !(lowered.starts_with("http://") || lowered.starts_with("https://")) {
+        return Err(format!("blocked non-web url: {url}"));
+    }
+    let parsed = tauri::Url::parse(trimmed).map_err(|e| format!("invalid web url: {e}"))?;
+    let host = parsed
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+        .unwrap_or_default();
+    if host.is_empty() {
+        return Err("blocked web url without host".to_string());
+    }
+    if matches!(
+        host.as_str(),
+        "tauri.localhost" | "asset.localhost" | "ipc.localhost"
+    ) {
+        return Err(format!("blocked internal Tauri host: {host}"));
+    }
+    Ok(())
+}
+
+/// Defense-in-depth for in-page navigations initiated by untrusted websites inside an overlay:
+/// block navigation to local `file:` URLs or Tauri internal schemes/hosts while allowing normal
+/// web sub-navigations (`http`, `https`, `about:blank`, `blob:`, `data:` etc.).
+pub fn is_blocked_overlay_navigation(uri: &str) -> bool {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if lowered.starts_with("file:")
+        || lowered.starts_with("tauri:")
+        || lowered.starts_with("asset:")
+        || lowered.starts_with("ipc:")
+    {
+        return true;
+    }
+    if let Ok(parsed) = tauri::Url::parse(trimmed) {
+        if let Some(host) = parsed.host_str() {
+            let h = host.to_ascii_lowercase();
+            if matches!(
+                h.as_str(),
+                "tauri.localhost" | "asset.localhost" | "ipc.localhost"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::{check_web_url, BrowserState};
+    use super::{
+        check_web_url, is_blocked_overlay_navigation, validate_browser_label, BrowserState,
+        MAX_SHAPE_HOLES,
+    };
     use std::collections::HashSet;
     use std::sync::Mutex;
     use tauri::{Emitter, Manager};
@@ -220,26 +289,36 @@ mod imp {
                 .and_then(|rest| rest.parse::<u8>().ok())
                 .is_some_and(|n| (1..=9).contains(&n))
         };
-        let taken = match () {
-            _ if !ctrl && !alt && !shift => code == "F1" || code == "F11",
-            _ if alt && !ctrl && !shift => {
-                code == "Enter"
-                    || code == "KeyT"
-                    || code == "KeyW"
-                    || digit_1_to_9("Digit")
-                    || digit_1_to_9("Numpad")
-            }
-            _ if ctrl && alt && !shift => code.starts_with("Arrow"),
-            _ if ctrl && shift && !alt => matches!(
+        let taken = if !ctrl && !alt && !shift {
+            code == "F1" || code == "F11"
+        } else if alt && !ctrl && !shift {
+            code == "Enter"
+                || code == "KeyT"
+                || code == "KeyW"
+                || digit_1_to_9("Digit")
+                || digit_1_to_9("Numpad")
+        } else if ctrl && alt && !shift {
+            code.starts_with("Arrow")
+        } else if ctrl && shift && !alt {
+            matches!(
                 code.as_str(),
                 "KeyP" | "KeyE" | "KeyO" | "KeyD" | "KeyW" | "BracketLeft" | "BracketRight"
-            ),
-            _ if ctrl && !alt && !shift => matches!(
+            )
+        } else if ctrl && !alt && !shift {
+            matches!(
                 code.as_str(),
-                "KeyK" | "KeyT" | "KeyW" | "Tab" | "Comma" | "Digit1" | "Digit3" | "Numpad1"
+                "KeyK"
+                    | "KeyT"
+                    | "KeyW"
+                    | "Tab"
+                    | "Comma"
+                    | "Digit1"
+                    | "Digit3"
+                    | "Numpad1"
                     | "Numpad3"
-            ),
-            _ => false,
+            )
+        } else {
+            false
         };
         taken.then_some((key, code))
     }
@@ -255,7 +334,11 @@ mod imp {
     /// interface đó không `Send` nên không giữ được ngoài main thread. WebView2 tự giải
     /// phóng toàn bộ handler khi controller của cửa sổ bị huỷ, nên chỉ cần quên label đi.
     pub fn attach(app: tauri::AppHandle, label: String) -> Result<(), String> {
-        if !app.state::<BrowserRegistry>().claim(&label) {
+        validate_browser_label(&label)?;
+        let Some(registry) = app.try_state::<BrowserRegistry>() else {
+            return Err("browser registry is unavailable".to_string());
+        };
+        if !registry.claim(&label) {
             return Ok(());
         }
 
@@ -267,7 +350,14 @@ mod imp {
             let started = {
                 let app = handle.clone();
                 let label = attached_label.clone();
-                NavigationStartingEventHandler::create(Box::new(move |sender, _args| {
+                NavigationStartingEventHandler::create(Box::new(move |sender, args| {
+                    if let Some(args) = args {
+                        let uri = read_string(|out| unsafe { args.Uri(out) });
+                        if is_blocked_overlay_navigation(&uri) {
+                            unsafe { args.SetCancel(true)? };
+                            return Ok(());
+                        }
+                    }
                     if let Some(core) = sender {
                         emit_state(&app, &read_state(&label, &core, Some(true)));
                     }
@@ -362,7 +452,9 @@ mod imp {
         });
 
         if result.is_err() {
-            app.state::<BrowserRegistry>().release(&label);
+            if let Some(registry) = app.try_state::<BrowserRegistry>() {
+                registry.release(&label);
+            }
             return result;
         }
 
@@ -431,12 +523,15 @@ mod imp {
         // Attach chỉ được coi là xong khi *cả hai* nửa đã gắn. Giữ label trong khi nửa sau
         // hỏng sẽ khiến lần attach lại im lặng trả Ok mà phím tắt vẫn chết.
         if keys.is_err() {
-            app.state::<BrowserRegistry>().release(&label);
+            if let Some(registry) = app.try_state::<BrowserRegistry>() {
+                registry.release(&label);
+            }
         }
         keys
     }
 
     pub fn navigate(app: tauri::AppHandle, label: String, url: String) -> Result<(), String> {
+        validate_browser_label(&label)?;
         check_web_url(&url)?;
         with_core(&app, &label, move |core| {
             let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
@@ -445,12 +540,14 @@ mod imp {
     }
 
     pub fn reload(app: tauri::AppHandle, label: String) -> Result<(), String> {
+        validate_browser_label(&label)?;
         with_core(&app, &label, move |core| {
             unsafe { core.Reload() }.map_err(|e| e.to_string())
         })
     }
 
     pub fn go(app: tauri::AppHandle, label: String, forward: bool) -> Result<(), String> {
+        validate_browser_label(&label)?;
         with_core(&app, &label, move |core| {
             let call = if forward {
                 unsafe { core.GoForward() }
@@ -462,12 +559,14 @@ mod imp {
     }
 
     pub fn stop(app: tauri::AppHandle, label: String) -> Result<(), String> {
+        validate_browser_label(&label)?;
         with_core(&app, &label, move |core| {
             unsafe { core.Stop() }.map_err(|e| e.to_string())
         })
     }
 
     pub fn state(app: tauri::AppHandle, label: String) -> Result<BrowserState, String> {
+        validate_browser_label(&label)?;
         let owned = label.clone();
         with_core(&app, &label, move |core| Ok(read_state(&owned, core, None)))
     }
@@ -490,9 +589,14 @@ mod imp {
         holes: Vec<super::ShapeHole>,
     ) -> Result<(), String> {
         use windows::Win32::Graphics::Gdi::{
-            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, HRGN, RGN_DIFF,
+            CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF,
         };
         use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+        validate_browser_label(&label)?;
+        if holes.len() > MAX_SHAPE_HOLES {
+            return Err(format!("too many shape holes ({} > {MAX_SHAPE_HOLES})", holes.len()));
+        }
 
         let window = app
             .get_webview_window(&label)
@@ -545,13 +649,13 @@ mod imp {
             unsafe { CombineRgn(Some(base), Some(base), Some(cut), RGN_DIFF) };
             // `CombineRgn` chép kết quả vào `base`; region tạm phải tự xoá, nếu không mỗi
             // khung hình dock trượt là một GDI object rò ra.
-            let _ = unsafe { DeleteObject(HRGN::from(cut).into()) };
+            let _ = unsafe { DeleteObject(cut.into()) };
         }
 
         // SetWindowRgn nhận quyền sở hữu region khi thành công (khác 0). Nếu thất bại (0),
         // caller phải tự DeleteObject để không rò rỉ GDI handle.
         if unsafe { SetWindowRgn(hwnd, Some(base), true) } == 0 {
-            let _ = unsafe { DeleteObject(HRGN::from(base).into()) };
+            let _ = unsafe { DeleteObject(base.into()) };
         }
         Ok(())
     }
@@ -563,6 +667,7 @@ mod imp {
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
             COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
         };
+        validate_browser_label(&label)?;
         with_core(&app, &label, move |core| {
             let core_v19 = core
                 .cast::<ICoreWebView2_19>()

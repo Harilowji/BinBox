@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, State};
 
+const MAX_WATCHED_PATHS: usize = 128;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FileChangedPayload {
     pub path: String,
@@ -97,14 +99,25 @@ impl WatcherManager {
     }
 
     pub fn watch(&self, app: AppHandle, path: &str) -> Result<(), String> {
-        let p = Path::new(path).canonicalize().map_err(|e| e.to_string())?;
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::ensure_watcher_locked(&mut inner, app)?;
+        let safe_path = crate::fs_cmd::validate_reveal_target(path)?;
+        let p = Path::new(&safe_path).canonicalize().map_err(|e| e.to_string())?;
+        let cleaned = p.to_string_lossy();
+        let cleaned_path = cleaned
+            .strip_prefix(r"\\?\UNC\")
+            .map(|unc| format!(r"\\{unc}"))
+            .unwrap_or_else(|| cleaned.strip_prefix(r"\\?\").unwrap_or(&cleaned).to_string());
+        crate::fs_cmd::validate_reveal_target(&cleaned_path)?;
 
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(references) = inner.watched_paths.get_mut(&p) {
-            *references += 1;
+            *references = references.saturating_add(1);
             return Ok(());
         }
+        if inner.watched_paths.len() >= MAX_WATCHED_PATHS {
+            return Err(format!("Maximum watched files limit ({MAX_WATCHED_PATHS}) reached"));
+        }
+
+        Self::ensure_watcher_locked(&mut inner, app)?;
 
         if let Some(ref mut watcher) = inner.watcher {
             if let Err(e) = watcher.watch(&p, RecursiveMode::NonRecursive) {
@@ -121,11 +134,12 @@ impl WatcherManager {
     /// Unwatch a file by path, safely cleaning up reference counts even if the file was
     /// deleted from disk before `unwatch_file` ran (when `canonicalize()` would fail).
     pub fn unwatch(&self, path: &str) -> Result<(), String> {
+        let safe_path = crate::fs_cmd::validate_reveal_target(path)?;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let resolved = match Path::new(path).canonicalize() {
+        let resolved = match Path::new(&safe_path).canonicalize() {
             Ok(canon) => Some(canon),
             Err(_) => {
-                let best = canonicalize_best_effort(Path::new(path));
+                let best = canonicalize_best_effort(Path::new(&safe_path));
                 let target_key = normalize_path_key(&best);
                 inner
                     .watched_paths

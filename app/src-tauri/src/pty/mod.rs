@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::{Channel, InvokeResponseBody};
 
+const MAX_PTY_SESSIONS: usize = 64;
+
 /// Nhiều session cùng lúc ngay từ đầu — phase 04 sẽ có nhiều panel,
 /// và đổi từ một-session sang nhiều-session sau đó thì phải viết lại nửa module.
 #[derive(Default)]
@@ -32,12 +34,25 @@ impl PtyManager {
         on_data: Channel<InvokeResponseBody>,
         flush_ms: u64,
     ) -> Result<SessionId> {
+        {
+            let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if map.len() >= MAX_PTY_SESSIONS {
+                return Err(anyhow!(
+                    "maximum active PTY session limit ({MAX_PTY_SESSIONS}) reached"
+                ));
+            }
+        }
         let s = Arc::new(PtySession::spawn(shell, cwd, rows, cols, on_data, flush_ms)?);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, s);
+        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_PTY_SESSIONS {
+            drop(map);
+            s.shutdown(true);
+            return Err(anyhow!(
+                "maximum active PTY session limit ({MAX_PTY_SESSIONS}) reached"
+            ));
+        }
+        map.insert(id, s);
         Ok(id)
     }
 

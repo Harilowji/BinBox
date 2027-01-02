@@ -21,8 +21,11 @@ use tauri::State;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 4096;
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024; // 4 MB
+const MAX_REQUEST_ID_LEN: usize = 128;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_POLL_TIMEOUT: Duration = Duration::from_millis(400);
+const ERROR_BODY_READ_CAP: Duration = Duration::from_millis(1500);
 
 #[derive(Default)]
 pub struct AiStreamRegistry {
@@ -42,6 +45,14 @@ impl AiStreamRegistry {
     pub fn cancel(&self, request_id: &str) {
         let map = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(flag) = map.get(request_id) {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    /// Cancels all in-flight local AI streams cleanly (called on application shutdown).
+    pub fn cancel_all(&self) {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, flag) in map.drain() {
             flag.store(true, Ordering::Release);
         }
     }
@@ -80,9 +91,15 @@ pub fn parse_local_chat_endpoint(raw: &str) -> Result<ParsedLocalEndpoint, Strin
     if trimmed.is_empty() {
         return Err("AI endpoint URL is empty".to_string());
     }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("AI endpoint URL contains control characters".to_string());
+    }
     let parsed = tauri::Url::parse(trimmed).map_err(|e| format!("Invalid AI endpoint URL: {e}"))?;
     if parsed.scheme() != "http" {
         return Err("Local AI proxy only handles http:// loopback endpoints".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Local AI endpoint URL must not include credentials".to_string());
     }
     let host_str = parsed
         .host_str()
@@ -112,6 +129,9 @@ pub fn parse_local_chat_endpoint(raw: &str) -> Result<ParsedLocalEndpoint, Strin
     } else {
         host_str.to_string()
     };
+    if path_with_query.contains(['\r', '\n']) || host_header.contains(['\r', '\n']) {
+        return Err("AI endpoint URL produced invalid HTTP header characters".to_string());
+    }
 
     Ok(ParsedLocalEndpoint {
         host_header,
@@ -121,7 +141,7 @@ pub fn parse_local_chat_endpoint(raw: &str) -> Result<ParsedLocalEndpoint, Strin
     })
 }
 
-fn connect_loopback(ep: &ParsedLocalEndpoint) -> Result<TcpStream, String> {
+fn connect_loopback(ep: &ParsedLocalEndpoint, cancelled: &AtomicBool) -> Result<TcpStream, String> {
     let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), ep.port);
     let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), ep.port);
 
@@ -134,6 +154,9 @@ fn connect_loopback(ep: &ParsedLocalEndpoint) -> Result<TcpStream, String> {
 
     let mut last_err = None;
     for addr in addrs {
+        if cancelled.load(Ordering::Acquire) {
+            return Err("cancelled".to_string());
+        }
         match TcpStream::connect_timeout(addr, CONNECT_TIMEOUT) {
             Ok(stream) => return Ok(stream),
             Err(err) => last_err = Some(err),
@@ -206,7 +229,7 @@ fn read_line_crlf<R: BufRead>(
         }
     }
     let s = String::from_utf8_lossy(&buf)
-        .trim_end_matches(&['\r', '\n'][..])
+        .trim_end_matches(['\r', '\n'])
         .to_string();
     Ok(Some(s))
 }
@@ -239,7 +262,7 @@ fn read_exact_poll<R: Read>(
     Ok(total)
 }
 
-fn flush_utf8_pending(pending: &mut Vec<u8>, force_all: bool, on_event: &Channel<AiStreamEvent>) {
+fn flush_utf8_pending(pending: &mut Vec<u8>, force_all: bool, emit: &mut impl FnMut(AiStreamEvent)) {
     if pending.is_empty() {
         return;
     }
@@ -254,23 +277,28 @@ fn flush_utf8_pending(pending: &mut Vec<u8>, force_all: bool, on_event: &Channel
     let chunk: Vec<u8> = pending.drain(..safe_len).collect();
     let text = String::from_utf8_lossy(&chunk).into_owned();
     if !text.is_empty() {
-        let _ = on_event.send(AiStreamEvent::Chunk { data: text });
+        emit(AiStreamEvent::Chunk { data: text });
     }
 }
 
-fn stream_local_http(
+/// Streams a local HTTP/1.1 chat completion over loopback, invoking `emit` for each event.
+/// Separated from `tauri::ipc::Channel` so integration tests can verify streaming, errors,
+/// keep-alive error bodies, and cancellation against a real loopback `TcpListener`.
+pub fn stream_local_http_with<F: FnMut(AiStreamEvent)>(
     ep: &ParsedLocalEndpoint,
     api_key: Option<&str>,
     body_json: &str,
     inactivity: Duration,
     cancelled: &AtomicBool,
-    on_event: &Channel<AiStreamEvent>,
+    mut emit: F,
 ) -> Result<(), (String, bool)> {
+    use std::fmt::Write as _;
+
     if cancelled.load(Ordering::Acquire) {
         return Err(("cancelled".to_string(), false));
     }
 
-    let mut stream = connect_loopback(ep).map_err(|m| (m, false))?;
+    let mut stream = connect_loopback(ep, cancelled).map_err(|m| (m, false))?;
     let _ = stream.set_read_timeout(Some(READ_POLL_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_nodelay(true);
@@ -279,12 +307,12 @@ fn stream_local_http(
         "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: text/event-stream, application/json\r\nConnection: close\r\nContent-Length: {}\r\n",
         ep.path,
         ep.host_header,
-        body_json.as_bytes().len()
+        body_json.len()
     );
     if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
         // Strip CR/LF to prevent header injection.
         let clean_key: String = key.chars().filter(|&c| c != '\r' && c != '\n').collect();
-        req.push_str(&format!("Authorization: Bearer {clean_key}\r\n"));
+        let _ = write!(req, "Authorization: Bearer {clean_key}\r\n");
     }
     req.push_str("\r\n");
 
@@ -334,15 +362,44 @@ fn stream_local_http(
         }
     }
 
-    let _ = on_event.send(AiStreamEvent::Status {
+    emit(AiStreamEvent::Status {
         status,
         content_type: content_type.clone(),
     });
 
     if !(200..300).contains(&status) {
-        let mut err_buf = vec![0u8; MAX_ERROR_BODY_BYTES];
-        let n = read_exact_poll(&mut reader, &mut err_buf, cancelled, &mut deadline, inactivity)
-            .unwrap_or(0);
+        // Respect Content-Length and cap error-body wait so servers that ignore
+        // `Connection: close` on 4xx/5xx responses never stall for the full 90s timeout.
+        let target_len = content_length
+            .map(|len| len.min(MAX_ERROR_BODY_BYTES))
+            .unwrap_or(MAX_ERROR_BODY_BYTES);
+        let err_inactivity = inactivity.min(ERROR_BODY_READ_CAP);
+        let mut err_deadline = Instant::now() + err_inactivity;
+        let mut err_buf = vec![0u8; target_len];
+        let n = if target_len == 0 {
+            0
+        } else if content_length.is_some() {
+            read_exact_poll(&mut reader, &mut err_buf, cancelled, &mut err_deadline, err_inactivity)
+                .unwrap_or(0)
+        } else {
+            let mut got = 0;
+            while got < err_buf.len()
+                && !cancelled.load(Ordering::Acquire)
+                && Instant::now() < err_deadline
+            {
+                match reader.read(&mut err_buf[got..]) {
+                    Ok(0) => break,
+                    Ok(k) => {
+                        got += k;
+                        // Stop after receiving the first error snippet when length is unknown.
+                        break;
+                    }
+                    Err(ref e) if is_would_block(e) => continue,
+                    Err(_) => break,
+                }
+            }
+            got
+        };
         let body_snippet = String::from_utf8_lossy(&err_buf[..n]).trim().to_string();
         return Err((
             if body_snippet.is_empty() {
@@ -386,7 +443,7 @@ fn stream_local_http(
                     break;
                 }
                 pending_utf8.extend_from_slice(&buf[..got]);
-                flush_utf8_pending(&mut pending_utf8, false, on_event);
+                flush_utf8_pending(&mut pending_utf8, false, &mut emit);
                 remaining -= got;
             }
             // Consume trailing CRLF after chunk payload.
@@ -407,7 +464,7 @@ fn stream_local_http(
                 break;
             }
             pending_utf8.extend_from_slice(&buf[..got]);
-            flush_utf8_pending(&mut pending_utf8, false, on_event);
+            flush_utf8_pending(&mut pending_utf8, false, &mut emit);
             remaining -= got;
         }
     } else {
@@ -424,7 +481,7 @@ fn stream_local_http(
                 Ok(n) => {
                     deadline = Instant::now() + inactivity;
                     pending_utf8.extend_from_slice(&buf[..n]);
-                    flush_utf8_pending(&mut pending_utf8, false, on_event);
+                    flush_utf8_pending(&mut pending_utf8, false, &mut emit);
                 }
                 Err(ref e) if is_would_block(e) => continue,
                 Err(e) => return Err((format!("Read error: {e}"), false)),
@@ -432,7 +489,7 @@ fn stream_local_http(
         }
     }
 
-    flush_utf8_pending(&mut pending_utf8, true, on_event);
+    flush_utf8_pending(&mut pending_utf8, true, &mut emit);
     Ok(())
 }
 
@@ -446,25 +503,37 @@ pub async fn ai_local_chat_stream(
     timeout_secs: Option<u64>,
     on_event: Channel<AiStreamEvent>,
 ) -> Result<(), String> {
+    let trimmed_id = request_id.trim();
+    if trimmed_id.is_empty() || trimmed_id.len() > MAX_REQUEST_ID_LEN {
+        return Err("Invalid AI request_id".to_string());
+    }
+    if body_json.len() > MAX_REQUEST_BODY_BYTES {
+        return Err(format!(
+            "AI request payload exceeds maximum size ({} MB)",
+            MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+        ));
+    }
     let parsed = parse_local_chat_endpoint(&endpoint)?;
-    let cancel_flag = registry.register(&request_id);
+    let cancel_flag = registry.register(trimmed_id);
     let inactivity = Duration::from_secs(timeout_secs.unwrap_or(90).clamp(10, 300));
     let flag_for_thread = Arc::clone(&cancel_flag);
     let on_event_clone = on_event.clone();
 
     let res = tauri::async_runtime::spawn_blocking(move || {
-        stream_local_http(
+        stream_local_http_with(
             &parsed,
             api_key.as_deref(),
             &body_json,
             inactivity,
             &flag_for_thread,
-            &on_event_clone,
+            |ev| {
+                let _ = on_event_clone.send(ev);
+            },
         )
     })
     .await;
 
-    registry.finish(&request_id, &cancel_flag);
+    registry.finish(trimmed_id, &cancel_flag);
 
     match res {
         Ok(Ok(())) => {

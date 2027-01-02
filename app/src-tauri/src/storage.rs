@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
+const MAX_STATE_BYTES: usize = 8 * 1024 * 1024; // 8 MB
 static STATE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -80,6 +81,12 @@ pub fn save_state_to_path(path: &Path, state: &AppSavedState) -> Result<(), Stri
     ));
 
     let json = serde_json::to_string_pretty(state).map_err(|e| e.to_string())?;
+    if json.len() > MAX_STATE_BYTES {
+        return Err(format!(
+            "Saved workspace state exceeds maximum allowed size ({} MB)",
+            MAX_STATE_BYTES / (1024 * 1024)
+        ));
+    }
     let write_res = (|| -> Result<(), String> {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -102,6 +109,13 @@ pub fn save_state_to_path(path: &Path, state: &AppSavedState) -> Result<(), Stri
 pub fn load_state_from_path(path: &Path) -> Result<Option<AppSavedState>, String> {
     if !path.is_file() {
         return Ok(None);
+    }
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_STATE_BYTES as u64 {
+        return Err(format!(
+            "Saved workspace state file exceeds maximum allowed size ({} MB)",
+            MAX_STATE_BYTES / (1024 * 1024)
+        ));
     }
     let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
     if data.trim().is_empty() {

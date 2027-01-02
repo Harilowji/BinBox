@@ -133,15 +133,16 @@ fn parse_library_folders(vdf_path: &Path) -> Vec<PathBuf> {
     // Tìm dòng chứa `"path"\t\t"..."` hoặc `"path" "..."`
     for line in content.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("\"path\"") {
-            let parts: Vec<&str> = trimmed.split('"').collect();
-            // parts[0] = "", parts[1] = "path", parts[2] = spaces, parts[3] = path value
-            if parts.len() >= 4 {
-                let path_val = parts[3].replace(r"\\", r"\");
-                let pb = PathBuf::from(path_val);
-                if pb.is_dir() {
-                    folders.push(pb);
-                }
+        let parts: Vec<&str> = trimmed.split('"').collect();
+        // parts[0] = "", parts[1] = "path", parts[2] = spaces, parts[3] = path value
+        if parts.len() >= 4 && parts[1].eq_ignore_ascii_case("path") {
+            let path_val = parts[3].replace(r"\\", r"\");
+            if crate::fs_cmd::is_unc_path(&path_val) {
+                continue;
+            }
+            let pb = PathBuf::from(path_val);
+            if pb.is_dir() {
+                folders.push(pb);
             }
         }
     }

@@ -362,7 +362,10 @@ export function NativeBrowserSurface({
           }
           wake();
         });
-        if (!ownsLease()) return;
+        if (!ownsLease()) {
+          void nextWindow.close().catch(() => {});
+          return;
+        }
 
         const offError = await nextWindow.once<unknown>("tauri://error", (event) => {
           if (ownsLease()) errorRef.current(String(event.payload));
@@ -387,7 +390,11 @@ export function NativeBrowserSurface({
           registerUnlisten(fn);
         }
       } catch (error) {
-        if (ownsLease()) errorRef.current(String(error));
+        if (!ownsLease() && browserWindow) {
+          void browserWindow.close().catch(() => {});
+        } else if (ownsLease()) {
+          errorRef.current(String(error));
+        }
       }
     };
 
@@ -409,7 +416,7 @@ export function NativeBrowserSurface({
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("resize", wake);
       for (const unlisten of unlisteners) unlisten();
-      if (browserWindow && created) void browserWindow.close().catch(() => {});
+      if (browserWindow) void browserWindow.close().catch(() => {});
     };
   }, [panelKey]);
 

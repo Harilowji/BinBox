@@ -13,6 +13,21 @@ export default defineConfig(async () => ({
   //
   // 1. prevent Vite from obscuring rust errors
   clearScreen: false,
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (id.includes("@xterm/xterm") || id.includes("@xterm/addon-fit")) return "vendor-xterm";
+          if (id.includes("@material/material-color-utilities")) return "vendor-material";
+          if (id.includes("lucide-react") || id.includes("react-file-icon")) return "vendor-icons";
+          if (id.includes("react-dom") || id.includes("react") || id.includes("zustand")) {
+            return "vendor-react";
+          }
+        },
+      },
+    },
+  },
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
     port: 1420,

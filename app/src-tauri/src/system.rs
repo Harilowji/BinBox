@@ -124,7 +124,7 @@ fn read_system_info() -> SystemInfo {
         let build = registry_text(CURRENT_VERSION, "CurrentBuildNumber").unwrap_or_default();
         let ubr = registry_u32(CURRENT_VERSION, "UBR");
 
-        return SystemInfo {
+        SystemInfo {
             os: display_windows_name(
                 registry_text(CURRENT_VERSION, "ProductName").unwrap_or_else(|| "Windows".into()),
                 &build,
@@ -145,7 +145,7 @@ fn read_system_info() -> SystemInfo {
                 .to_string(),
             cores: std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1),
             gpu: display_adapter().unwrap_or_default(),
-        };
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -347,7 +347,7 @@ pub fn system_metrics(io: Option<bool>) -> SystemMetrics {
         let (disk_read, disk_write) = pair(prev.and_then(|p| p.disk), now.disk);
         let (net_rx, net_tx) = pair(prev.and_then(|p| p.net), now.net);
 
-        return SystemMetrics {
+        SystemMetrics {
             memory_total: if ok { memory.ullTotalPhys } else { 0 },
             memory_available: if ok { memory.ullAvailPhys } else { 0 },
             uptime_seconds: unsafe { GetTickCount64() / 1_000 },
@@ -365,20 +365,21 @@ pub fn system_metrics(io: Option<bool>) -> SystemMetrics {
             disk_write,
             net_rx,
             net_tx,
-        };
+        }
     }
 
     #[cfg(not(target_os = "windows"))]
-    let _ = io;
-    #[cfg(not(target_os = "windows"))]
-    SystemMetrics {
-        memory_total: 0,
-        memory_available: 0,
-        uptime_seconds: 0,
-        cpu_usage: None,
-        disk_read: None,
-        disk_write: None,
-        net_rx: None,
-        net_tx: None,
+    {
+        let _ = io;
+        SystemMetrics {
+            memory_total: 0,
+            memory_available: 0,
+            uptime_seconds: 0,
+            cpu_usage: None,
+            disk_read: None,
+            disk_write: None,
+            net_rx: None,
+            net_tx: None,
+        }
     }
 }

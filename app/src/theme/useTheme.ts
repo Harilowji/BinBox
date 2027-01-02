@@ -224,7 +224,9 @@ export function useTheme() {
         if (!cancelled) setSeed(seed, "wallpaper", path, "", blur, colors);
       })
       .catch((e) => {
-        console.warn("Could not read wallpaper; using fallback colors:", e);
+        if ("__TAURI_INTERNALS__" in window) {
+          console.warn("Could not read wallpaper; using fallback colors:", e);
+        }
         if (!cancelled) setSeed(FALLBACK_SEED, "fallback", "", String(e?.message ?? e));
       });
     return () => {

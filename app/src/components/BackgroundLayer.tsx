@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useBackgroundStore, type WeWallpaperInfo } from "../store/settings";
 import { setCustomWallpaper, useDesktopWallpaper, useThemeStore } from "../theme/useTheme";
 import { safeListen } from "../utils/safeListen";
@@ -19,39 +20,56 @@ export function BackgroundLayer() {
   // 1. Quản lý vòng đời (Conditional Lifecycle) của backend Wallpaper Engine
   useEffect(() => {
     let cancelled = false;
-    let disposePalette: (() => void) | null = null;
-    let disposeChange: (() => void) | null = null;
+    const unlisteners: UnlistenFn[] = [];
 
     if (mode === "wallpaper_engine") {
-      // Đăng ký listener TRƯỚC khi gọi `we_set_active(true)` để không bỏ lỡ phát sóng ban đầu
-      // và tránh gọi song song `we_get_current()` gây race file cache.
-      disposePalette = safeListen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
-        if (cancelled) return;
-        setWeInfo(event.payload);
-        setWeConnected(true);
-        setWeError(null);
-      });
+      if (!("__TAURI_INTERNALS__" in window)) {
+        setWeConnected(false);
+        setWeError("Wallpaper Engine requires the desktop runtime.");
+        return;
+      }
 
-      disposeChange = safeListen<WeWallpaperInfo>("wallpaper-engine:changed", (event) => {
-        if (cancelled) return;
-        setWeInfo(event.payload);
-        setWeConnected(true);
-      });
+      // Đợi đăng ký xong cả hai listener TRƯỚC khi gọi `we_set_active(true)` để không bỏ lỡ
+      // sự kiện phát sóng ban đầu.
+      void (async () => {
+        try {
+          const [offPalette, offChange] = await Promise.all([
+            listen<WeWallpaperInfo>("tauri://wallpaper-palette-updated", (event) => {
+              if (cancelled) return;
+              setWeInfo(event.payload);
+              setWeConnected(true);
+              setWeError(null);
+            }),
+            listen<WeWallpaperInfo | null>("wallpaper-engine:changed", (event) => {
+              if (cancelled) return;
+              const next = event.payload ?? null;
+              setWeInfo(next);
+              setWeConnected(next !== null);
+              if (next) setWeError(null);
+            }),
+          ]);
+          if (cancelled) {
+            offPalette();
+            offChange();
+            return;
+          }
+          unlisteners.push(offPalette, offChange);
 
-      invoke("we_set_active", { active: true })
-        .then(() => {
+          await invoke("we_set_active", { active: true });
           if (cancelled) return;
           setWeConnected(true);
           setWeError(null);
-        })
-        .catch((err) => {
+        } catch (err) {
           if (cancelled) return;
           setWeConnected(false);
           setWeError(String(err));
-        });
+        }
+      })();
     } else {
       // Hủy tiến trình giám sát trong Rust ngay lập tức để duy trì 0.0% CPU
-      invoke("we_set_active", { active: false }).catch(() => {});
+      if ("__TAURI_INTERNALS__" in window) {
+        invoke("we_set_active", { active: false }).catch(() => {});
+      }
       // Nếu rời Wallpaper Engine và wallpaperPath còn trỏ vào cache WE thì khôi phục về mặc định.
       const currentWp = useThemeStore.getState().opts.wallpaperPath;
       if (currentWp && /we_cache/i.test(currentWp)) {
@@ -61,9 +79,12 @@ export function BackgroundLayer() {
 
     return () => {
       cancelled = true;
-      disposePalette?.();
-      disposeChange?.();
-      if (mode === "wallpaper_engine") {
+      for (const unlisten of unlisteners) {
+        try {
+          unlisten();
+        } catch {}
+      }
+      if (mode === "wallpaper_engine" && "__TAURI_INTERNALS__" in window) {
         invoke("we_set_active", { active: false }).catch(() => {});
       }
     };

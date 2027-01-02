@@ -506,7 +506,10 @@ function resolveDefaultShell(): Promise<string | null> {
         cachedDefaultShell = info?.shell ? baseName(info.shell) : null;
         return cachedDefaultShell;
       })
-      .catch(() => null);
+      .catch(() => {
+        defaultShellPromise = null;
+        return null;
+      });
   }
   return defaultShellPromise;
 }

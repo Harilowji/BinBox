@@ -20,6 +20,30 @@ const PIPE_QUEUE_CAP: usize = 32;
 const WRITE_QUEUE_CAP: usize = 64;
 /// Số nhịp flush liên tiếp giữ lại tail UTF-8 dang dở trước khi xả (tránh kẹt byte nhị phân lẻ).
 const MAX_STALE_UTF8_TICKS: u8 = 2;
+/// Prevent ConPTY `COORD` (`i16`) wraparound or excessive screen-buffer allocation.
+pub const MAX_PTY_ROWS: u16 = 500;
+pub const MAX_PTY_COLS: u16 = 500;
+/// Upper bound per single `pty_write` IPC call (2 MiB).
+pub const MAX_PTY_WRITE_BYTES: usize = 2 * 1024 * 1024;
+
+pub fn clamp_pty_dimensions(rows: u16, cols: u16) -> (u16, u16) {
+    (rows.clamp(1, MAX_PTY_ROWS), cols.clamp(1, MAX_PTY_COLS))
+}
+
+/// Validates optional `cwd` / `shell` strings passed over IPC so `Path::is_dir` or
+/// `spawn_command` can never initiate an SMB/UNC connection or hang on a Windows device path.
+pub fn sanitize_pty_path_input(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_control())
+        || crate::fs_cmd::is_unc_path(trimmed)
+        || crate::fs_cmd::has_ntfs_ads_colon(trimmed)
+        || crate::fs_cmd::check_no_windows_device(trimmed).is_err()
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
 /// Trả về độ dài prefix lớn nhất `<= bytes.len()` không cắt ngang một ký tự UTF-8 đa byte
 /// hợp lệ đang dang dở ở cuối slice (tiếng Việt 2–3 byte, emoji/CJK 4 byte).
@@ -585,8 +609,10 @@ fn build_shell_command(shell: &str, cwd: Option<&str>) -> CommandBuilder {
         cmd.args(["/Q"]);
     }
 
-    let valid_cwd = cwd
-        .filter(|d| !d.trim().is_empty() && Path::new(d).is_dir())
+    let safe_cwd = sanitize_pty_path_input(cwd);
+    let valid_cwd = safe_cwd
+        .as_deref()
+        .filter(|d| Path::new(d).is_dir())
         .map(PathBuf::from)
         .or_else(|| {
             std::env::var_os("USERPROFILE")
@@ -611,8 +637,8 @@ fn resolve_shell_candidates(shell: Option<&str>) -> Vec<String> {
         }
     };
 
-    if let Some(requested) = shell.map(str::trim).filter(|s| !s.is_empty()) {
-        let requested_path = Path::new(requested);
+    if let Some(requested) = sanitize_pty_path_input(shell) {
+        let requested_path = Path::new(&requested);
         let skip_broken_alias = requested_path.is_absolute() && !is_runnable_shell(requested_path);
         let is_bare_name = !requested.contains('\\') && !requested.contains('/');
         let low = requested.to_ascii_lowercase();
@@ -621,19 +647,19 @@ fn resolve_shell_candidates(shell: Option<&str>) -> Vec<String> {
             #[cfg(target_os = "windows")]
             {
                 if is_bare_name {
-                    if let Some(resolved) = resolve_runnable_in_path(requested) {
+                    if let Some(resolved) = resolve_runnable_in_path(&requested) {
                         push_unique(resolved);
                     } else if low != "pwsh" && low != "pwsh.exe" {
-                        push_unique(requested.to_string());
+                        push_unique(requested.clone());
                     }
                 } else {
-                    push_unique(requested.to_string());
+                    push_unique(requested.clone());
                 }
             }
             #[cfg(not(target_os = "windows"))]
             {
                 let _ = is_bare_name;
-                push_unique(requested.to_string());
+                push_unique(requested.clone());
             }
         }
 
@@ -662,8 +688,7 @@ impl PtySession {
         on_data: Channel<InvokeResponseBody>,
         flush_ms: u64,
     ) -> Result<Self> {
-        let rows = rows.max(1);
-        let cols = cols.max(1);
+        let (rows, cols) = clamp_pty_dimensions(rows, cols);
         let pair = native_pty_system()
             .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
             .map_err(|e| anyhow!("openpty: {e}"))?;
@@ -690,9 +715,8 @@ impl PtySession {
             }
         }
 
-        let child = match spawned_child {
-            Some(c) => c,
-            None => return Err(last_err.unwrap_or_else(|| anyhow!("no runnable shell found"))),
+        let Some(mut child) = spawned_child else {
+            return Err(last_err.unwrap_or_else(|| anyhow!("no runnable shell found")));
         };
 
         // Gắn tiến trình shell vào Windows Job Object (KILL_ON_JOB_CLOSE) để dọn sạch
@@ -705,8 +729,26 @@ impl PtySession {
         // Bỏ slave để reader nhận EOF khi shell thoát.
         drop(pair.slave);
 
-        let reader = pair.master.try_clone_reader().map_err(|e| anyhow!("reader: {e}"))?;
-        let mut writer = pair.master.take_writer().map_err(|e| anyhow!("writer: {e}"))?;
+        let reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => {
+                drop(job);
+                let _ = child.kill();
+                drop(pair.master);
+                let _ = child.wait();
+                return Err(anyhow!("reader: {e}"));
+            }
+        };
+        let mut writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => {
+                drop(job);
+                let _ = child.kill();
+                drop(pair.master);
+                let _ = child.wait();
+                return Err(anyhow!("writer: {e}"));
+            }
+        };
 
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -813,6 +855,12 @@ impl PtySession {
 
     /// Gửi dữ liệu tới stdin của tiến trình con thông qua kênh có giới hạn (tránh phình RAM khi child treo).
     pub fn write(&self, data: &[u8]) -> Result<()> {
+        if data.len() > MAX_PTY_WRITE_BYTES {
+            return Err(anyhow!(
+                "pty write payload exceeds limit ({} bytes)",
+                MAX_PTY_WRITE_BYTES
+            ));
+        }
         let tx = self.inner.tx_write.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(tx) = tx else {
             return Err(anyhow!("pty session is closed"));
@@ -821,13 +869,14 @@ impl PtySession {
     }
 
     pub fn resize(&self, rows: u16, cols: u16) -> Result<()> {
+        let (rows, cols) = clamp_pty_dimensions(rows, cols);
         let master = self.inner.master.lock().unwrap_or_else(|e| e.into_inner());
         let Some(ref m) = *master else {
             return Err(anyhow!("pty session is closed"));
         };
         m.resize(PtySize {
-            rows: rows.max(1),
-            cols: cols.max(1),
+            rows,
+            cols,
             pixel_width: 0,
             pixel_height: 0,
         })

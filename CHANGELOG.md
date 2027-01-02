@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.8] - 2027-01-03
+
+> Security & IPC hardening across Rust backend and frontend panels, hardened GitHub Release auto-updater, and comprehensive runtime/Rust verification suites.
+
+### Added
+- **Runtime & IPC Hardening Gate (`scripts/check-hardening.mjs`)**: Automated checks verifying preview dirty drafts & BOM/EOL preservation, AI action/SSE guards, layout snapshot salvage, geometry bounds, native surface LRU/label charset parity, SemVer updater selection, CSP restrictions, and full Rust <-> TypeScript IPC command parity, alongside expanded Rust `core_tests.rs`.
+
+### Changed
+- **Backend & Capability Security Hardening**: Hardened `window_cmd.rs`, `fs_cmd.rs`, `browser.rs`, `wallpaper.rs`, `ai_proxy.rs`, `audio.rs`, `pty/`, `watcher.rs`, `system.rs`, and `storage.rs`; tightened CSP with `base-uri 'self'` and `form-action 'self'`; removed unused `opener:default` capability, `@tauri-apps/plugin-opener`, `@xterm/addon-search`, legacy `tailwind.config.js`, and dead `AudioVisualizer.tsx`.
+
+### Fixed
+- **Auto-Updater Reliability (`useAppUpdater.ts`)**: Added strict SemVer and numeric beta tag comparison, preferred `x64` NSIS `*-setup.exe` assets with trusted GitHub repository URL validation, disabled HTTP caching (`cache: "no-store"`), and hardened silent install/relaunch handling.
+
 ## [0.2.7] - 2026-12-29
 
 > Local AI Rust streaming proxy (LM Studio / Ollama), -86.8% WebView2 idle RAM & 0% idle CPU optimization, WebView2 Z-order/focus/Titlebar fixes, and 2K WCAG UX/UI upgrade (8/8 Visual QA PASS).

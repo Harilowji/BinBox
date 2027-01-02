@@ -5,6 +5,7 @@ import { safeListen } from "../utils/safeListen";
 import { ImagePreview } from "./ImagePreview";
 import { MarkdownPreview } from "./MarkdownPreview";
 import { DiffPreview } from "./DiffPreview";
+import { diskText, editorText, getDraft, setDirty } from "./dirty";
 import { PanelHeader, type HeadAction } from "../panel/PanelHeader";
 
 type Props = {
@@ -30,22 +31,33 @@ function countLinesFast(text: string): number {
 }
 
 export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
-  // `content` lưu chuẩn LF để khớp với `<textarea>`; `fileEolRef` giữ đúng EOL gốc (\r\n hay \n).
-  const [content, setContent] = useState<string>("");
-  const [editContent, setEditContent] = useState<string>("");
-  const [isDirty, setIsDirty] = useState<boolean>(false);
-  const isDirtyRef = useRef(false);
+  const initialDraft = getDraft(panelKey, path);
+  const ext = getExtension(path);
+  const detectedType = detectType(ext, mode);
+
+  // `content` lưu chuẩn LF không BOM để khớp với `<textarea>`; `originalRawRef` giữ nguyên
+  // BOM và EOL gốc (\r\n, \r hoặc \n) để `diskText()` bảo toàn định dạng tệp khi lưu.
+  const [content, setContent] = useState<string>(() =>
+    initialDraft ? editorText(initialDraft.original) : "",
+  );
+  const [editContent, setEditContent] = useState<string>(() => initialDraft?.text ?? "");
+  const [isDirty, setIsDirty] = useState<boolean>(() => Boolean(initialDraft));
+  const isDirtyRef = useRef(isDirty);
   isDirtyRef.current = isDirty;
-  const editContentRef = useRef("");
+  const editContentRef = useRef(editContent);
   editContentRef.current = editContent;
-  const fileEolRef = useRef<"\r\n" | "\n">("\n");
+  const originalRawRef = useRef<string>(initialDraft?.original ?? "");
 
   const [stat, setStat] = useState<FileStat | null>(null);
   const [dimensions, setDimensions] = useState<{ width: number; height: number } | null>(null);
   const [imageRev, setImageRev] = useState<number>(0);
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loading, setLoading] = useState<boolean>(() => !initialDraft);
   const [error, setError] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<"rendered" | "raw" | "edit">("rendered");
+  const [viewMode, setViewMode] = useState<"rendered" | "raw" | "edit">(() =>
+    initialDraft ? "edit" : detectedType === "text" ? "raw" : "rendered",
+  );
+  const viewModeRef = useRef(viewMode);
+  viewModeRef.current = viewMode;
   const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const gutterRef = useRef<HTMLDivElement>(null);
@@ -64,21 +76,33 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
     };
   }, []);
 
-  const ext = getExtension(path);
-  const detectedType = detectType(ext, mode);
-
   useEffect(() => {
-    setContent("");
-    setEditContent("");
-    editContentRef.current = "";
-    fileEolRef.current = "\n";
-    setIsDirty(false);
-    isDirtyRef.current = false;
+    const draft = getDraft(panelKey, path);
+    if (draft) {
+      const normalizedOrig = editorText(draft.original);
+      originalRawRef.current = draft.original;
+      setContent(normalizedOrig);
+      setEditContent(draft.text);
+      editContentRef.current = draft.text;
+      setIsDirty(true);
+      isDirtyRef.current = true;
+      setViewMode("edit");
+      viewModeRef.current = "edit";
+    } else {
+      originalRawRef.current = "";
+      setContent("");
+      setEditContent("");
+      editContentRef.current = "";
+      setIsDirty(false);
+      isDirtyRef.current = false;
+      const defaultMode = detectedType === "text" ? "raw" : "rendered";
+      setViewMode(defaultMode);
+      viewModeRef.current = defaultMode;
+    }
     setSaveStatus("idle");
     setDimensions(null);
     setImageRev(0);
-    setViewMode(detectedType === "text" ? "raw" : "rendered");
-  }, [path, detectedType]);
+  }, [panelKey, path, detectedType]);
 
   useEffect(() => {
     let cancelled = false;
@@ -103,19 +127,15 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
       invoke<string>("fs_read_text", { path })
         .then((raw) => {
           if (!cancelled && currentRequest === requestId) {
-            const withoutBom = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
-            const hasCrlf = withoutBom.includes("\r\n");
-            const normalized = hasCrlf ? withoutBom.replace(/\r\n/g, "\n") : withoutBom;
-            fileEolRef.current = hasCrlf ? "\r\n" : "\n";
-            setContent(normalized);
-            // Chỉ đồng bộ editContent nếu đang ở chế độ edit và không có chỉnh sửa chưa lưu.
-            setViewMode((curMode) => {
-              if (curMode === "edit" && !isDirtyRef.current) {
+            const normalized = editorText(raw);
+            if (!isDirtyRef.current) {
+              originalRawRef.current = raw;
+              setContent(normalized);
+              if (viewModeRef.current === "edit") {
                 setEditContent(normalized);
                 editContentRef.current = normalized;
               }
-              return curMode;
-            });
+            }
             setError(null);
             setLoading(false);
           }
@@ -128,7 +148,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
         });
     };
 
-    setLoading(true);
+    setLoading(!getDraft(panelKey, path));
     setError(null);
     loadData(false);
 
@@ -150,7 +170,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
       invoke("unwatch_file", { path }).catch(() => {});
       disposeFileWatch();
     };
-  }, [path, detectedType]);
+  }, [panelKey, path, detectedType]);
 
   const handleOpenExternal = () => {
     invoke("fs_open_external", { path }).catch((e) => {
@@ -158,21 +178,50 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
     });
   };
 
+  const syncDraft = useCallback(
+    (nextText: string, baseContent: string, rawOriginal: string) => {
+      const dirty = nextText !== baseContent;
+      setIsDirty(dirty);
+      isDirtyRef.current = dirty;
+      setDirty(
+        panelKey,
+        dirty ? { path, original: rawOriginal, text: nextText } : null,
+      );
+    },
+    [panelKey, path],
+  );
+
   const handleSave = useCallback(() => {
     if (saveStatus === "saving" || loading || Boolean(error) || !isDirty) return;
     const savePath = path;
     const saveNormalized = editContent;
-    const diskContent =
-      fileEolRef.current === "\r\n" ? saveNormalized.replace(/\n/g, "\r\n") : saveNormalized;
+    const diskContent = diskText(originalRawRef.current, saveNormalized);
     setSaveStatus("saving");
-    invoke("fs_write_text", { path: savePath, content: diskContent, overwrite: true })
+    const pending = invoke<void>("fs_write_text", {
+      path: savePath,
+      content: diskContent,
+      overwrite: true,
+    })
       .then(() => {
-        if (!mountedRef.current || currentPathRef.current !== savePath) return;
+        if (!mountedRef.current || currentPathRef.current !== savePath) {
+          if (getDraft(panelKey, savePath)?.text === saveNormalized) {
+            setDirty(panelKey, null);
+          }
+          return;
+        }
+        originalRawRef.current = diskContent;
         setContent(saveNormalized);
         // Chỉ xoá cờ dirty nếu người dùng chưa gõ thêm trong lúc fs_write_text đang chạy.
         if (editContentRef.current === saveNormalized) {
           setIsDirty(false);
           isDirtyRef.current = false;
+          setDirty(panelKey, null);
+        } else {
+          setDirty(panelKey, {
+            path: savePath,
+            original: diskContent,
+            text: editContentRef.current,
+          });
         }
         setSaveStatus("saved");
         if (saveStatusTimerRef.current !== null) window.clearTimeout(saveStatusTimerRef.current);
@@ -191,13 +240,19 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
           if (mountedRef.current) setSaveStatus("idle");
         }, 3000);
       });
-  }, [path, editContent, saveStatus, loading, error, isDirty]);
+    setDirty(panelKey, {
+      path: savePath,
+      original: originalRawRef.current,
+      text: saveNormalized,
+      pending,
+    });
+  }, [panelKey, path, editContent, saveStatus, loading, error, isDirty]);
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const val = e.target.value;
     setEditContent(val);
     editContentRef.current = val;
-    setIsDirty(val !== content);
+    syncDraft(val, content, originalRawRef.current);
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -215,7 +270,7 @@ export function PreviewPanel({ panelKey, path, mode = "auto" }: Props) {
       const next = val.substring(0, start) + "  " + val.substring(end);
       setEditContent(next);
       editContentRef.current = next;
-      setIsDirty(next !== content);
+      syncDraft(next, content, originalRawRef.current);
       requestAnimationFrame(() => {
         if (!mountedRef.current || !el.isConnected) return;
         el.selectionStart = el.selectionEnd = start + 2;

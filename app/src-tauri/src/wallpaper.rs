@@ -4,7 +4,11 @@
 //! khi ảnh nền đến từ Spotlight hoặc slideshow — đúng hai trường hợp hay gặp nhất.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager};
+
+const MAX_LOGO_BYTES: u64 = 25 * 1024 * 1024; // 25 MB
+static LOGO_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Bản sao Windows tự tạo mỗi khi đổi ảnh nền. Không có phần mở rộng nhưng vẫn là ảnh hợp lệ.
 /// Đây là chỗ duy nhất còn ảnh khi giá trị registry trỏ vào file đã bị xoá.
@@ -57,75 +61,114 @@ pub fn wallpaper_path() -> Result<String, String> {
         .ok_or_else(|| "Wallpaper not found".to_string())
 }
 
-/// Mở hộp chọn ảnh của Windows. Chỉ trả đường dẫn, tuyệt đối không đổi wallpaper Desktop.
-/// Ảnh này là nền riêng của workspace và frontend dùng nó để sinh cả bảng màu Material You.
-#[tauri::command]
-pub fn wallpaper_pick() -> Option<String> {
-    rfd::FileDialog::new()
-        .add_filter("Wallpaper images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-        .pick_file()
-        .map(|path| path.to_string_lossy().into_owned())
+#[cfg(windows)]
+fn replace_logo_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
-/// Chọn ảnh hiển thị thay logo ASCII ở panel sysfetch. Ảnh được sao chép vào thư mục
-/// cấu hình của Tethys để việc di chuyển/xoá file gốc không làm mất logo đã lưu.
-#[tauri::command]
-pub fn sysfetch_logo_pick(app: AppHandle) -> Result<Option<String>, String> {
-    let Some(source) = rfd::FileDialog::new()
-        .add_filter("Logo images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-        .pick_file()
-    else {
-        return Ok(None);
-    };
+#[cfg(not(windows))]
+fn replace_logo_atomic(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(from, to)
+}
 
-    let extension = source
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase)
-        .filter(|value| matches!(value.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"))
-        .ok_or_else(|| "Unsupported logo image format".to_string())?;
+/// Mở hộp chọn ảnh của Windows trên background thread để không chặn UI/PTY.
+/// Chỉ trả đường dẫn, tuyệt đối không đổi wallpaper Desktop.
+#[tauri::command]
+pub async fn wallpaper_pick() -> Option<String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        rfd::FileDialog::new()
+            .add_filter("Wallpaper images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+            .pick_file()
+            .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Chọn ảnh hiển thị thay logo ASCII ở panel sysfetch. Ảnh được sao chép nguyên tử vào
+/// thư mục cấu hình của BinBox để việc di chuyển/xoá file gốc không làm mất logo đã lưu.
+#[tauri::command]
+pub async fn sysfetch_logo_pick(app: AppHandle) -> Result<Option<String>, String> {
     let logo_dir = app
         .path()
         .app_config_dir()
         .map_err(|error| error.to_string())?
         .join("assets");
-    std::fs::create_dir_all(&logo_dir).map_err(|error| error.to_string())?;
 
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let target = logo_dir.join(format!("sysfetch-logo-{stamp}.{extension}"));
-    let temporary = logo_dir.join(format!("sysfetch-logo-{stamp}.tmp"));
-    std::fs::copy(&source, &temporary).map_err(|error| error.to_string())?;
-    if target.exists() {
-        std::fs::remove_file(&target).map_err(|error| error.to_string())?;
-    }
-    if let Err(error) = std::fs::rename(&temporary, &target) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.to_string());
-    }
-    if !target.is_file() {
-        return Err("The selected logo could not be saved".to_string());
-    }
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, String> {
+        let Some(source) = rfd::FileDialog::new()
+            .add_filter("Logo images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+            .pick_file()
+        else {
+            return Ok(None);
+        };
 
-    // Chỉ dọn các bản logo managed cũ sau khi bản mới đã được ghi thành công.
-    if let Ok(entries) = std::fs::read_dir(&logo_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let is_old_logo = path != target
-                && path.is_file()
-                && path
-                    .file_name()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|name| name.starts_with("sysfetch-logo"));
-            if is_old_logo {
-                let _ = std::fs::remove_file(path);
+        let meta = std::fs::metadata(&source).map_err(|error| error.to_string())?;
+        if !meta.is_file() {
+            return Err("Selected logo path is not a file".to_string());
+        }
+        if meta.len() > MAX_LOGO_BYTES {
+            return Err(format!(
+                "Selected logo image exceeds {} MB limit",
+                MAX_LOGO_BYTES / (1024 * 1024)
+            ));
+        }
+
+        let extension = source
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(str::to_ascii_lowercase)
+            .filter(|value| matches!(value.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif"))
+            .ok_or_else(|| "Unsupported logo image format".to_string())?;
+        std::fs::create_dir_all(&logo_dir).map_err(|error| error.to_string())?;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let seq = LOGO_SEQ.fetch_add(1, Ordering::Relaxed);
+        let target = logo_dir.join(format!("sysfetch-logo-{stamp}-{seq}.{extension}"));
+        let temporary = logo_dir.join(format!(".sysfetch-logo-{stamp}-{seq}.tmp"));
+        std::fs::copy(&source, &temporary).map_err(|error| error.to_string())?;
+        if let Err(error) = replace_logo_atomic(&temporary, &target) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.to_string());
+        }
+        if !target.is_file() {
+            return Err("The selected logo could not be saved".to_string());
+        }
+
+        // Chỉ dọn các bản logo managed cũ sau khi bản mới đã được ghi thành công.
+        if let Ok(entries) = std::fs::read_dir(&logo_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let is_old_logo = path != target
+                    && path.is_file()
+                    && path
+                        .file_name()
+                        .and_then(|value| value.to_str())
+                        .is_some_and(|name| name.starts_with("sysfetch-logo"));
+                if is_old_logo {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
-    }
 
-    Ok(Some(target.to_string_lossy().into_owned()))
+        Ok(Some(target.to_string_lossy().into_owned()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[cfg_attr(not(test), allow(dead_code))]

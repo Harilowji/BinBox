@@ -497,30 +497,50 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       if (useRustLocalProxy) {
         await new Promise<void>((resolve, reject) => {
           const channel = new Channel<LocalStreamEvent>();
+          let settled = false;
+          let postInvokeTimer: number | null = null;
+          const cleanup = () => {
+            controller.signal.removeEventListener("abort", cancel);
+            if (postInvokeTimer !== null) {
+              window.clearTimeout(postInvokeTimer);
+              postInvokeTimer = null;
+            }
+          };
+          const safeResolve = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            resolve();
+          };
+          const safeReject = (err: unknown) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          };
           const cancel = () => {
             invoke("ai_local_chat_cancel", { requestId: reqId }).catch(() => {});
-            reject(new Error("Aborted"));
+            safeReject(new Error("Aborted"));
           };
           controller.signal.addEventListener("abort", cancel, { once: true });
           channel.onmessage = (ev) => {
-            if (controller.signal.aborted || response.done || activeRequestIdRef.current !== reqId) return;
+            if (settled || controller.signal.aborted || response.done || activeRequestIdRef.current !== reqId) return;
             if (ev.event === "chunk") {
               try {
                 consumeRawChunk(ev.data);
-                if (response.done) resolve();
+                if (response.done) safeResolve();
               } catch (err) {
-                reject(err);
+                safeReject(err);
               }
             } else if (ev.event === "status") {
               resetTimer();
+            } else if (ev.event === "error") {
+              timedOut = ev.timed_out;
+              safeReject(new Error(ev.message));
+            } else if (ev.event === "cancelled") {
+              safeReject(new Error("Đã hủy yêu cầu hiện tại."));
             } else {
-              controller.signal.removeEventListener("abort", cancel);
-              if (ev.event === "error") {
-                timedOut = ev.timed_out;
-                reject(new Error(ev.message));
-              } else if (ev.event === "cancelled") {
-                reject(new Error("Đã hủy yêu cầu hiện tại."));
-              } else resolve();
+              safeResolve();
             }
           };
 
@@ -531,7 +551,13 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
             bodyJson,
             timeoutSecs: 90,
             onEvent: channel,
-          }).catch(reject);
+          })
+            .then(() => {
+              if (!settled) {
+                postInvokeTimer = window.setTimeout(() => safeResolve(), 50);
+              }
+            })
+            .catch(safeReject);
         });
       } else {
           const hasApiKey = Boolean(config.apiKey.trim());
@@ -552,7 +578,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
           }
           if (res.body) {
             const reader = res.body.getReader();
-            const decoder = new TextDecoder("utf-8", { fatal: true });
+            const decoder = new TextDecoder("utf-8");
             while (!response.done) {
               const { value, done } = await reader.read();
               if (done) break;
@@ -565,6 +591,10 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
       }
 
       if (!mountedRef.current || activeRequestIdRef.current !== reqId) return;
+      if (streamFlushFrameRef.current !== null) {
+        window.cancelAnimationFrame(streamFlushFrameRef.current);
+        streamFlushFrameRef.current = null;
+      }
       const finalText = response.finish();
       showReply(finalText || "Không nhận được phản hồi từ mô hình AI.", !finalText);
     } catch (err: any) {
@@ -710,6 +740,14 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
   }, []);
 
   const endpointMeta = useMemo(() => normalizeAiEndpoint(config.endpoint), [config.endpoint]);
+  const endpointHost = useMemo(() => {
+    if (!endpointMeta.ok) return "Endpoint chưa hợp lệ";
+    try {
+      return new URL(endpointMeta.url).host;
+    } catch {
+      return "Endpoint chưa hợp lệ";
+    }
+  }, [endpointMeta]);
   const chipLabel = useMemo(() => {
     const model = config.model.trim() || "No model";
     if (!endpointMeta.ok) return "Invalid endpoint";
@@ -754,7 +792,7 @@ export function AiPanel({ panelKey }: { panelKey: string }) {
         kind="preview"
         icon={<Sparkles size={14} />}
         title="BinBox AI Agent"
-        subtitle={endpointMeta.ok ? new URL(endpointMeta.url).host : "Endpoint chưa hợp lệ"}
+        subtitle={endpointHost}
         chips={
           <span className={endpointMeta.ok ? "chip ok" : "chip err"} title={config.endpoint}>
             {chipLabel}

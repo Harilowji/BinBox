@@ -175,14 +175,15 @@ export function ExplorerPanel({ panelKey, path }: Props) {
     };
   }, []);
 
-  /** Điều hướng có ghi lịch sử — dùng cho click thư mục/breadcrumb, không dùng cho back/forward. */
-  const go = (target: string) => {
+  /** Điều hướng có ghi lịch sử — chỉ ghi khi đích mở được, tránh làm hỏng Back/Forward. */
+  const go = async (target: string): Promise<boolean> => {
     const from = listing?.path;
-    if (from && from !== target) {
+    const ok = await load(target);
+    if (ok && from && from !== target) {
       setPast((p) => [...p, from].slice(-MAX_NAV_HISTORY));
       setFuture([]);
     }
-    return load(target);
+    return ok;
   };
 
   const goBack = useCallback(() => {
@@ -399,18 +400,21 @@ export function ExplorerPanel({ panelKey, path }: Props) {
       id: "back",
       label: "Back",
       icon: <ArrowLeft size={12} />,
+      disabled: past.length === 0,
       onClick: () => past.length > 0 && goBack(),
     },
     {
       id: "forward",
       label: "Forward",
       icon: <ArrowRight size={12} />,
+      disabled: future.length === 0,
       onClick: () => future.length > 0 && goForward(),
     },
     {
       id: "up",
       label: "Go to parent folder",
       icon: <ArrowUp size={12} />,
+      disabled: !listing?.parent,
       onClick: () => listing?.parent && go(listing.parent),
     },
     {
@@ -588,7 +592,7 @@ function crumbs(p: string): { name: string; path: string }[] {
   const parts = p.split(/[/\\]/).filter(Boolean);
   const sep = p.includes("\\") ? "\\" : "/";
   const out: { name: string; path: string }[] = [];
-  let acc = p.startsWith("/") ? "" : "";
+  let acc = "";
   parts.forEach((part, i) => {
     acc = i === 0 ? (p.startsWith("/") ? sep + part : part) : acc + sep + part;
     out.push({ name: part, path: i === 0 && /^[a-zA-Z]:$/.test(part) ? part + sep : acc });

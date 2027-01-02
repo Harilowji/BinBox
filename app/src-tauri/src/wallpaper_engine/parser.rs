@@ -5,6 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 /// Upper bound for extracted PKGV video entries so malformed archives cannot fill disk.
 const MAX_PKG_VIDEO_BYTES: u64 = 256 * 1024 * 1024;
+/// Upper bound for Wallpaper Engine `config.json` reads.
+const MAX_WE_CONFIG_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resolve a relative path from untrusted `project.json` strictly within `base_dir`.
 /// Rejects UNC paths, absolute/drive paths, `..` traversal, and symlink escapes.
@@ -80,6 +82,14 @@ pub fn parse_active_wallpaper(
     config_path: &Path,
     cache_dir: &Path,
 ) -> Result<WeWallpaperInfo, String> {
+    let meta = std::fs::metadata(config_path)
+        .map_err(|e| format!("Failed to stat WE config.json: {e}"))?;
+    if meta.len() > MAX_WE_CONFIG_BYTES {
+        return Err(format!(
+            "WE config.json exceeds maximum supported size ({} MB)",
+            MAX_WE_CONFIG_BYTES / (1024 * 1024)
+        ));
+    }
     let content = std::fs::read_to_string(config_path)
         .map_err(|e| format!("Failed to read WE config.json: {e}"))?;
 
@@ -88,16 +98,18 @@ pub fn parse_active_wallpaper(
 
     let file_str = extract_wallpaper_file_from_json(&json)
         .ok_or_else(|| "No active wallpaper file found in Wallpaper Engine config".to_string())?;
+    let safe_file = crate::fs_cmd::validate_reveal_target(&file_str)
+        .map_err(|e| format!("Rejected unsafe wallpaper path in WE config.json: {e}"))?;
 
-    let mut target_path = PathBuf::from(&file_str);
+    let mut target_path = PathBuf::from(&safe_file);
     if !target_path.is_file() {
         // Có thể đường dẫn dùng forward slash hoặc relative
-        let normalized = file_str.replace('/', "\\");
+        let normalized = safe_file.replace('/', "\\");
         let alt = PathBuf::from(normalized);
         if alt.is_file() {
             target_path = alt;
         } else {
-            return Err(format!("Wallpaper file does not exist: {file_str}"));
+            return Err(format!("Wallpaper file does not exist: {safe_file}"));
         }
     }
 
@@ -289,7 +301,8 @@ fn carve_embedded_image<R: Read + Seek>(
         return None;
     }
 
-    if reader.seek(SeekFrom::Start(data_start + entry.offset as u64)).is_err() {
+    let pos = data_start.checked_add(entry.offset as u64)?;
+    if reader.seek(SeekFrom::Start(pos)).is_err() {
         return None;
     }
 
@@ -542,8 +555,8 @@ pub fn parse_pkg_header<R: Read + Seek>(
         return Err(format!("Excessive file count in PKGV: {file_count}"));
     }
 
-    // 4. Đọc bảng mục lục tệp
-    let mut entries = Vec::with_capacity(file_count);
+    // 4. Đọc bảng mục lục tệp (tránh pre-alloc mù 50k slot trên file hỏng)
+    let mut entries = Vec::with_capacity(file_count.min(1024));
     for _ in 0..file_count {
         reader
             .read_exact(&mut buf4)

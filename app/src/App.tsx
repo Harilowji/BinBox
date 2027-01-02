@@ -3,7 +3,8 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Tiles } from "./layout/Tiles";
-import { useSessions, type PanelType, type Workspace } from "./store/sessions";
+import type { Node } from "./layout/tree";
+import { useSessions, type Panel, type PanelType, type Workspace } from "./store/sessions";
 import { useTheme, useThemeStore } from "./theme/useTheme";
 import { restoreTheme, TERM_OPACITY_MAX, TERM_OPACITY_MIN } from "./theme/palette";
 import { confirmDiscard } from "./preview/dirty";
@@ -14,8 +15,18 @@ import { Dock, type DockItem } from "./dock/Dock";
 import { Folder, Globe, MonitorCog, Settings, Sparkles, Terminal } from "lucide-react";
 import { setSurfaceBlocker, shellFloatRef } from "./web/surfaceVisibility";
 import { BackgroundLayer } from "./components/BackgroundLayer";
-import { useBackgroundStore } from "./store/settings";
+import { useBackgroundStore, type BackgroundSettings } from "./store/settings";
 import { safeListen, safeSubscribe } from "./utils/safeListen";
+
+type SavedAppState = {
+  layout?: Node | null;
+  panels?: Panel[] | null;
+  focused?: string | null;
+  theme_opts?: unknown;
+  workspaces?: Workspace[] | null;
+  active_workspace_id?: string | null;
+  background_settings?: Partial<BackgroundSettings> | null;
+};
 
 // Popup phụ trợ, không phải màn hình mặc định — nạp khi cần giống mọi panel khác trong Tiles.
 const SettingsModal = lazy(() => import("./settings/SettingsModal").then(({ SettingsModal }) => ({ default: SettingsModal })));
@@ -176,7 +187,14 @@ export default function App() {
   // đây. Backend chỉ giữ đúng những tổ hợp Tethys gán rồi kể lại; dựng lại `KeyboardEvent`
   // để bảng phím tắt bên dưới vẫn là nguồn sự thật duy nhất.
   useEffect(() => {
-    return safeListen<{ key: string; code: string; ctrl: boolean; alt: boolean; shift: boolean }>(
+    return safeListen<{
+      label: string;
+      key: string;
+      code: string;
+      ctrl: boolean;
+      alt: boolean;
+      shift: boolean;
+    }>(
       "browser-key",
       (event) => {
         const { key, code, ctrl, alt, shift } = event.payload;
@@ -197,6 +215,7 @@ export default function App() {
 
   // CSS controls the webview only; the actual Acrylic/Mica surface belongs to Windows.
   useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
     invoke("app_window_set_vibrancy", {
       enabled: opts.windowVibrancy !== false,
       dark: opts.dark,
@@ -252,15 +271,7 @@ export default function App() {
         return;
       }
 
-      invoke<{
-        layout?: any;
-        panels?: any;
-        focused?: string;
-        theme_opts?: unknown;
-        workspaces?: any;
-        active_workspace_id?: string;
-        background_settings?: any;
-      } | null>("storage_load_state")
+      invoke<SavedAppState | null>("storage_load_state")
         .then((saved) => {
           if (cancelled) return;
           if (saved) {
@@ -273,7 +284,7 @@ export default function App() {
                 saved.panels ?? [],
                 saved.focused ?? null,
                 saved.workspaces,
-                saved.active_workspace_id,
+                saved.active_workspace_id ?? undefined,
               );
             } else if (saved.layout && saved.panels) {
               restore(saved.layout, saved.panels, saved.focused ?? null);
@@ -326,7 +337,8 @@ export default function App() {
 
     const unsubscribeClose = safeSubscribe((disposed) =>
       getCurrentWindow().onCloseRequested(async (event) => {
-        if (disposed() || !confirmDiscard()) {
+        if (disposed()) return;
+        if (!confirmDiscard()) {
           event.preventDefault();
           return;
         }
@@ -894,10 +906,11 @@ export default function App() {
       },
     ],
     [
-      split,
+      snapPanel,
       remove,
       move,
       createPanel,
+      focusSelectedPanelInput,
       refresh,
       setOpts,
       stepTermOpacity,

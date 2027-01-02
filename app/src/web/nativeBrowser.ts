@@ -82,6 +82,9 @@ function ensureGlobalListener() {
     for (const fn of targets) fn(state);
   });
   bridge = registration;
+  void registration.catch(() => {
+    if (bridge === registration) bridge = null;
+  });
   return registration;
 }
 

@@ -1,133 +1,168 @@
-// Unit tests for OSC 133 Shell Integration logic
+// Unit tests for real src/terminal/osc133.ts (OSC 133 Shell Integration)
 import assert from "node:assert/strict";
+import { build } from "esbuild";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-console.log("=== KIEM TRA OSC 133 PARSER (G2) ===");
-const MAX_COMMAND_BLOCKS = 512;
+console.log("=== KIEM TRA OSC 133 PARSER (real src/terminal/osc133.ts) ===");
 
-class MockTerminal {
+class FakeXtermTerminal {
   constructor() {
     this.cursorY = 0;
     this.baseY = 0;
+    this.viewportY = 0;
     this.lines = [];
+    this.oscHandlers = new Map();
+    this.disposedCount = 0;
+    this.scrolledTo = null;
+    this.scrolledBottom = 0;
   }
+
+  get parser() {
+    return {
+      registerOscHandler: (code, cb) => {
+        this.oscHandlers.set(code, cb);
+        return {
+          dispose: () => {
+            this.disposedCount += 1;
+            this.oscHandlers.delete(code);
+          },
+        };
+      },
+    };
+  }
+
   get buffer() {
     return {
       active: {
         cursorY: this.cursorY,
         baseY: this.baseY,
-        getLine: (y) => ({
-          translateToString: () => this.lines[y] || "",
-        }),
+        viewportY: this.viewportY,
+        getLine: (y) =>
+          y >= 0 && y < this.lines.length
+            ? { translateToString: () => this.lines[y] ?? "" }
+            : undefined,
       },
     };
   }
-}
 
-class TestOsc133Tracker {
-  constructor(term) {
-    this.term = term;
-    this.blocks = [];
-    this.currentBlock = null;
-    this.seq = 0;
+  emitOsc133(payload) {
+    const handler = this.oscHandlers.get(133);
+    if (handler) handler(payload);
   }
 
-  handleOsc133(data) {
-    const parts = data.split(";");
-    const action = parts[0]?.trim();
-    const currentY = this.term.buffer.active.cursorY + this.term.buffer.active.baseY;
+  scrollToLine(line) {
+    this.scrolledTo = line;
+    this.viewportY = line;
+  }
 
-    switch (action) {
-      case "A": {
-        const id = `cmd_${++this.seq}`;
-        this.currentBlock = {
-          id,
-          promptLine: currentY,
-          commandLine: currentY,
-          outputStartLine: currentY,
-          status: "running",
-          startTime: Date.now(),
-        };
-        break;
-      }
-      case "B": {
-        if (this.currentBlock) {
-          this.currentBlock.commandLine = currentY;
-          this.currentBlock.outputStartLine = currentY + 1;
-        }
-        break;
-      }
-      case "C": {
-        if (this.currentBlock) {
-          this.currentBlock.outputStartLine = currentY;
-          this.currentBlock.startTime = Date.now();
-          this.currentBlock.status = "running";
-        }
-        break;
-      }
-      case "D": {
-        const exitCode = parts.length > 1 && parts[1] !== "" ? parseInt(parts[1], 10) : 0;
-        if (this.currentBlock) {
-          this.currentBlock.endLine = currentY;
-          this.currentBlock.endTime = Date.now();
-          this.currentBlock.exitCode = isNaN(exitCode) ? 0 : exitCode;
-          this.currentBlock.status = exitCode === 0 ? "success" : "error";
-          this.blocks.push(this.currentBlock);
-          if (this.blocks.length > MAX_COMMAND_BLOCKS) {
-            this.blocks.splice(0, this.blocks.length - MAX_COMMAND_BLOCKS);
-          }
-          this.currentBlock = null;
-        }
-        break;
-      }
-    }
+  scrollToBottom() {
+    this.scrolledBottom += 1;
   }
 }
 
-const mockTerm = new MockTerminal();
-const tracker = new TestOsc133Tracker(mockTerm);
+const dir = mkdtempSync(join(tmpdir(), "binbox-osc133-check-"));
+try {
+  const out = join(dir, "osc133.mjs");
+  await build({
+    entryPoints: ["src/terminal/osc133.ts"],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    outfile: out,
+    logLevel: "warning",
+  });
+  const { Osc133Tracker } = await import(pathToFileURL(out).href);
 
-// Simulate Command 1: Success (exit 0)
-mockTerm.cursorY = 0;
-tracker.handleOsc133("A"); // Prompt start
-mockTerm.cursorY = 0;
-mockTerm.lines[0] = "PS D:\\noname> npm run build";
-tracker.handleOsc133("B"); // Command input
-mockTerm.cursorY = 1;
-mockTerm.lines[1] = "built in 2.4s";
-tracker.handleOsc133("C"); // Output start
-mockTerm.cursorY = 2;
-tracker.handleOsc133("D;0"); // Finished exit 0
+  const term = new FakeXtermTerminal();
+  const runningHistory = [];
+  let promptCount = 0;
+  let lastBlocksSnapshot = [];
+  const tracker = new Osc133Tracker(
+    term,
+    (blocks) => {
+      lastBlocksSnapshot = blocks;
+    },
+    (cmd) => {
+      runningHistory.push(cmd);
+    },
+    () => {
+      promptCount += 1;
+    },
+  );
 
-assert.equal(tracker.blocks.length, 1);
-assert.equal(tracker.blocks[0].status, "success");
-assert.equal(tracker.blocks[0].exitCode, 0);
-console.log("PASS: Command 1 (Success exit 0) ->", tracker.blocks[0]);
+  // Command 1: success with payload containing semicolons
+  term.cursorY = 0;
+  term.emitOsc133("A");
+  term.lines[0] = "PS D:\\BinBox> echo a; echo b";
+  term.emitOsc133("B");
+  term.cursorY = 1;
+  term.lines[1] = "a";
+  term.lines[2] = "b";
+  term.emitOsc133("C;echo a; echo b");
+  term.cursorY = 3;
+  term.emitOsc133("D;0");
 
-// Simulate Command 2: Error (exit 101)
-mockTerm.cursorY = 3;
-tracker.handleOsc133("A");
-mockTerm.cursorY = 3;
-mockTerm.lines[3] = "PS D:\\noname> cargo test";
-tracker.handleOsc133("B");
-mockTerm.cursorY = 4;
-mockTerm.lines[4] = "error[E0308]: mismatched types";
-tracker.handleOsc133("C");
-mockTerm.cursorY = 5;
-tracker.handleOsc133("D;101");
+  assert.equal(promptCount, 1);
+  assert.deepEqual(runningHistory, ["echo a; echo b", null]);
+  assert.equal(lastBlocksSnapshot.length, 1);
+  assert.equal(lastBlocksSnapshot[0].status, "success");
+  assert.equal(lastBlocksSnapshot[0].exitCode, 0);
+  assert.equal(tracker.getBlockCommand(lastBlocksSnapshot[0]), "echo a; echo b");
+  assert.equal(tracker.getBlockOutput(lastBlocksSnapshot[0]), "a\nb");
 
-assert.equal(tracker.blocks.length, 2);
-assert.equal(tracker.blocks[1].status, "error");
-assert.equal(tracker.blocks[1].exitCode, 101);
-console.log("PASS: Command 2 (Error exit 101) ->", tracker.blocks[1]);
+  // Command 2: error exit 101 without C payload (reads from buffer)
+  term.cursorY = 4;
+  term.emitOsc133("A");
+  term.lines[4] = "PS D:\\BinBox> cargo test";
+  term.emitOsc133("B");
+  term.cursorY = 5;
+  term.lines[5] = "error[E0308]: mismatched types";
+  term.emitOsc133("C");
+  term.cursorY = 6;
+  term.emitOsc133("D;101");
 
-// Metadata must remain bounded in terminals that stay open for days.
-for (let index = 0; index < 600; index += 1) {
-  mockTerm.cursorY = index + 6;
-  tracker.handleOsc133("A");
-  tracker.handleOsc133("D;0");
+  const blocks = tracker.getBlocks();
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[1].status, "error");
+  assert.equal(blocks[1].exitCode, 101);
+  assert.equal(tracker.getBlockCommand(blocks[1]), "PS D:\\BinBox> cargo test");
+  assert.equal(tracker.getBlockOutput(blocks[1]), "error[E0308]: mismatched types");
+
+  // Jump navigation
+  term.viewportY = 6;
+  tracker.jumpToPreviousCommand();
+  assert.equal(term.scrolledTo, 4);
+  tracker.jumpToPreviousCommand();
+  assert.equal(term.scrolledTo, 0);
+  tracker.jumpToNextCommand();
+  assert.equal(term.scrolledTo, 4);
+  tracker.jumpToNextCommand();
+  assert.equal(term.scrolledBottom, 1);
+
+  // Bounded block metadata (512 max)
+  for (let i = 0; i < 600; i += 1) {
+    term.cursorY = i + 7;
+    term.emitOsc133("A");
+    term.emitOsc133("D;0");
+  }
+  const capped = tracker.getBlocks();
+  assert.equal(capped.length, 512);
+  assert.equal(capped.at(-1).id, "cmd_602");
+
+  // dispose() unregisters OSC handler and stops callbacks
+  const prevRunningLen = runningHistory.length;
+  tracker.dispose();
+  tracker.dispose();
+  assert.equal(term.disposedCount, 1, "dispose() must unregister handler once");
+  term.emitOsc133("A");
+  term.emitOsc133("C;should-not-fire");
+  term.emitOsc133("D;0");
+  assert.equal(runningHistory.length, prevRunningLen, "disposed tracker must not fire callbacks");
+
+  console.log("PASS: Real Osc133Tracker lifecycle, callbacks, jumping, capping, and disposal passed!");
+} finally {
+  rmSync(dir, { recursive: true, force: true });
 }
-assert.equal(tracker.blocks.length, MAX_COMMAND_BLOCKS);
-assert.equal(tracker.blocks.at(-1).id, "cmd_602");
-console.log(`PASS: Command metadata remains capped at ${MAX_COMMAND_BLOCKS} blocks`);
-
-console.log("\n>>> TAT CA TEST OSC 133 DEU PASS (G2) <<<");

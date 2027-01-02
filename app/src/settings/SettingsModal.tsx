@@ -82,7 +82,7 @@ export function SettingsModal({ onClose }: Props) {
   const setWeError = useBackgroundStore((s) => s.setWeError);
   const [page, setPage] = useState<Page>("display");
   const [logoMissing, setLogoMissing] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.2.7");
+  const [appVersion, setAppVersion] = useState("0.2.8");
   const [devUpdateConfirm, setDevUpdateConfirm] = useState(false);
   const [devUpdateStatus, setDevUpdateStatus] = useState<string | null>(null);
   const devUpdateTimerRef = useRef<number | null>(null);
@@ -744,9 +744,16 @@ export function SettingsModal({ onClose }: Props) {
                         ? "Checking..."
                         : updateState === "downloading"
                           ? "Updating..."
-                          : updateState === "available"
-                            ? "Restart to update"
-                            : "Check for updates"
+                          : updateState === "installed"
+                            ? "Restarting..."
+                            : updateState === "available"
+                              ? "Restart to update"
+                              : "Check for updates"
+                    }
+                    disabled={
+                      updateState === "checking" ||
+                      updateState === "downloading" ||
+                      updateState === "installed"
                     }
                     onClick={updateState === "available" ? handleInstallUpdate : handleCheckForUpdate}
                   />
@@ -884,6 +891,7 @@ function ActionRow({
   note,
   action,
   danger = false,
+  disabled = false,
   onClick,
 }: {
   icon: ReactNode;
@@ -891,13 +899,14 @@ function ActionRow({
   note: string;
   action: string;
   danger?: boolean;
+  disabled?: boolean;
   onClick: () => void;
 }) {
   return (
     <div className="set-item">
       <span className="set-item-icon">{icon}</span>
       <span className="set-copy"><span className="set-label">{label}</span><small>{note}</small></span>
-      <button type="button" className={"set-btn" + (danger ? " danger" : "")} onClick={onClick}>{action}</button>
+      <button type="button" className={"set-btn" + (danger ? " danger" : "")} disabled={disabled} onClick={onClick}>{action}</button>
     </div>
   );
 }

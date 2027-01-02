@@ -6,38 +6,68 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_READ_BYTES: u64 = 5 * 1024 * 1024; // 5 MB
+const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024; // 16 MB
 static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const ALLOWED_URL_SCHEMES: &[&str] = &["http", "https", "mailto"];
 const BLOCKED_WINDOWS_EXTENSIONS: &[&str] = &[
-    "exe",
+    "ade",
+    "adp",
+    "appref-ms",
+    "application",
     "bat",
+    "chm",
     "cmd",
     "com",
-    "msi",
-    "msp",
-    "msc",
-    "ps1",
-    "psm1",
-    "psd1",
-    "vbs",
-    "vbe",
+    "cpl",
+    "diagcab",
+    "dll",
+    "exe",
+    "gadget",
+    "hta",
+    "img",
+    "inf",
+    "ins",
+    "iso",
+    "isp",
+    "jar",
+    "jnlp",
     "js",
     "jse",
+    "library-ms",
+    "lnk",
+    "msc",
+    "msh",
+    "msh1",
+    "msh2",
+    "mshxml",
+    "msi",
+    "msp",
+    "mst",
+    "ocx",
+    "pif",
+    "ps1",
+    "ps2",
+    "psc1",
+    "psc2",
+    "psd1",
+    "psm1",
+    "reg",
+    "scf",
+    "scr",
+    "searchconnector-ms",
+    "settingcontent-ms",
+    "theme",
+    "themepack",
+    "url",
+    "vb",
+    "vbe",
+    "vbs",
+    "vhd",
+    "vhdx",
+    "website",
     "wsf",
     "wsh",
-    "lnk",
-    "url",
-    "pif",
-    "cpl",
-    "reg",
-    "inf",
-    "jar",
-    "scr",
-    "hta",
-    "appref-ms",
-    "dll",
-    "ocx",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -46,7 +76,7 @@ pub enum ExternalTarget {
     LocalPath(String),
 }
 
-fn is_windows_drive_path(s: &str) -> bool {
+pub(crate) fn is_windows_drive_path(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return false;
@@ -60,15 +90,76 @@ fn is_windows_drive_path(s: &str) -> bool {
     bytes[2] == b'\\' || bytes[2] == b'/'
 }
 
-fn is_unc_path(s: &str) -> bool {
+pub(crate) fn is_unc_path(s: &str) -> bool {
     let normalized = s.replace('/', "\\");
     normalized.starts_with(r"\\") || normalized.starts_with(r"\??\")
 }
 
-fn has_ntfs_ads_colon(path: &str) -> bool {
+pub(crate) fn has_ntfs_ads_colon(path: &str) -> bool {
     let bytes = path.as_bytes();
     let start = if is_windows_drive_path(path) { 2 } else { 0 };
     bytes[start..].contains(&b':')
+}
+
+pub(crate) fn is_windows_reserved_device_part(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "0" | "1"
+                    | "2"
+                    | "3"
+                    | "4"
+                    | "5"
+                    | "6"
+                    | "7"
+                    | "8"
+                    | "9"
+                    | "\u{b9}"
+                    | "\u{b2}"
+                    | "\u{b3}"
+            )
+        })
+}
+
+pub(crate) fn check_no_windows_device(path: &str) -> Result<(), String> {
+    let tail = if is_windows_drive_path(path) {
+        path.get(2..).unwrap_or("")
+    } else {
+        path
+    };
+    for part in tail.split(['/', '\\']) {
+        if !part.is_empty() && is_windows_reserved_device_part(part) {
+            return Err(format!("Blocked Windows reserved device path component: {part}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_blocked_extension(path: &str) -> Result<(), String> {
+    // Windows strips trailing dots and whitespace when resolving paths.
+    let normalized = path.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if let Some(ext) = Path::new(normalized)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+    {
+        if BLOCKED_WINDOWS_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(format!("Blocked executable file extension: .{ext}"));
+        }
+    }
+    Ok(())
 }
 
 pub fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
@@ -98,17 +189,8 @@ pub fn validate_external_target(raw: &str) -> Result<ExternalTarget, String> {
         return Err(format!("Blocked NTFS alternate data stream path: {trimmed}"));
     }
 
-    // Windows strips trailing dots and whitespace when resolving paths.
-    let normalized = trimmed.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
-    if let Some(ext) = Path::new(normalized)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-    {
-        if BLOCKED_WINDOWS_EXTENSIONS.contains(&ext.as_str()) {
-            return Err(format!("Blocked executable file extension: .{ext}"));
-        }
-    }
+    check_no_windows_device(trimmed)?;
+    check_blocked_extension(trimmed)?;
 
     Ok(ExternalTarget::LocalPath(trimmed.to_string()))
 }
@@ -130,6 +212,7 @@ pub fn validate_reveal_target(raw: &str) -> Result<String, String> {
     if has_ntfs_ads_colon(trimmed) {
         return Err(format!("Blocked NTFS alternate data stream path: {trimmed}"));
     }
+    check_no_windows_device(trimmed)?;
     Ok(trimmed.to_string())
 }
 
@@ -171,11 +254,23 @@ pub struct FileStat {
 
 #[tauri::command]
 pub fn fs_read_text(path: String) -> Result<String, String> {
-    validate_reveal_target(&path)?;
-    let p = Path::new(&path);
-    let file = fs::File::open(p).map_err(|e| format!("Could not open file '{path}': {e}"))?;
+    let safe_path = validate_reveal_target(&path)?;
+    let p = Path::new(&safe_path);
+    let file = fs::File::open(p).map_err(|e| format!("Could not open file '{safe_path}': {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Could not inspect file '{safe_path}': {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("Not a regular file: '{safe_path}'"));
+    }
+    if meta.len() > MAX_READ_BYTES {
+        return Err(format!(
+            "File is too large to preview directly (> {} MB)",
+            MAX_READ_BYTES / (1024 * 1024)
+        ));
+    }
 
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(meta.len().min(MAX_READ_BYTES) as usize);
     file.take(MAX_READ_BYTES + 1)
         .read_to_end(&mut buf)
         .map_err(|e| format!("Could not read file: {e}"))?;
@@ -221,11 +316,10 @@ pub fn validate_write_path(raw: &str) -> Result<String, String> {
         return Err("Missing file name".to_string());
     }
     for part in tail.split(['/', '\\']) {
-        let stem = part.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
-        let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-            || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT"))
-                .is_some_and(|n| matches!(n, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "\u{b9}" | "\u{b2}" | "\u{b3}"));
-        if device || part.ends_with(['.', ' ']) || part.contains(['<', '>', '"', '|', '?', '*']) {
+        if is_windows_reserved_device_part(part)
+            || part.ends_with(['.', ' '])
+            || part.contains(['<', '>', '"', '|', '?', '*'])
+        {
             return Err(format!("Invalid Windows path component: {part}"));
         }
     }
@@ -234,10 +328,34 @@ pub fn validate_write_path(raw: &str) -> Result<String, String> {
 
 #[tauri::command]
 pub fn fs_write_text(path: String, content: String, overwrite: Option<bool>) -> Result<(), String> {
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(format!(
+            "Content exceeds maximum allowed file write size ({} MB)",
+            MAX_WRITE_BYTES / (1024 * 1024)
+        ));
+    }
     let safe_path = validate_write_path(&path)?;
     let p = Path::new(&safe_path);
     let name = p.file_name().ok_or("Missing file name")?;
     let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+
+    // Verify existing ancestor is local BEFORE creating subdirectories, preventing creation
+    // across a symlink or junction that points to a remote UNC share.
+    #[cfg(windows)]
+    {
+        let mut cursor = Some(parent);
+        while let Some(anc) = cursor {
+            if anc.exists() {
+                let canon_anc = anc.canonicalize().map_err(|e| e.to_string())?;
+                if !is_windows_drive_path(&clean(&canon_anc)) {
+                    return Err("Blocked non-local write directory".to_string());
+                }
+                break;
+            }
+            cursor = anc.parent().filter(|q| !q.as_os_str().is_empty());
+        }
+    }
+
     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     // Keep the canonical extended prefix for MoveFileExW beyond MAX_PATH.
     let parent_dir = parent.canonicalize().map_err(|e| e.to_string())?;
@@ -246,6 +364,9 @@ pub fn fs_write_text(path: String, content: String, overwrite: Option<bool>) -> 
         return Err("Blocked non-local write directory".to_string());
     }
     let destination = parent_dir.join(name);
+    if destination.is_dir() {
+        return Err("Cannot overwrite a directory with a text file".to_string());
+    }
     let overwrite = overwrite.unwrap_or(false);
     let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
@@ -299,6 +420,23 @@ pub fn fs_stat(path: String) -> Result<FileStat, String> {
     })
 }
 
+/// Validates a local path (and its canonical symlink target if it exists) before handing
+/// it to the OS shell opener so a benign-looking symlink cannot launch an executable or UNC target.
+pub fn validate_external_local_open(local_path: &str) -> Result<String, String> {
+    let path = Path::new(local_path);
+    if path.exists() {
+        let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+        let cleaned = clean(&canonical);
+        match validate_external_target(&cleaned)? {
+            ExternalTarget::LocalPath(validated) => return Ok(validated),
+            ExternalTarget::Url(_) => {
+                return Err("Resolved path unexpectedly parsed as URL".to_string());
+            }
+        }
+    }
+    Ok(local_path.to_string())
+}
+
 #[tauri::command]
 pub fn fs_open_external(app: tauri::AppHandle, path: String) -> Result<(), String> {
     use tauri_plugin_opener::OpenerExt;
@@ -307,10 +445,12 @@ pub fn fs_open_external(app: tauri::AppHandle, path: String) -> Result<(), Strin
             .opener()
             .open_url(url, None::<&str>)
             .map_err(|e| e.to_string()),
-        ExternalTarget::LocalPath(local_path) => app
-            .opener()
-            .open_path(local_path, None::<&str>)
-            .map_err(|e| e.to_string()),
+        ExternalTarget::LocalPath(local_path) => {
+            let safe_local = validate_external_local_open(&local_path)?;
+            app.opener()
+                .open_path(safe_local, None::<&str>)
+                .map_err(|e| e.to_string())
+        }
     }
 }
 
@@ -435,11 +575,7 @@ pub fn fs_list_dir(
         });
     }
 
-    entries.sort_by(|a, b| match (a.is_dir, b.is_dir) {
-        (true, false) => std::cmp::Ordering::Less,
-        (false, true) => std::cmp::Ordering::Greater,
-        _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
     Ok(DirListing {
         path: clean(&dir),
@@ -465,12 +601,8 @@ pub struct DriveInfo {
     pub kind: String,
 }
 
-/// Liệt kê các ổ đĩa đang gắn — nguồn cho dropdown chọn ổ trong Explorer.
-///
-/// `GetLogicalDrives` trả về bitmask 26 bit (bit 0 = A:), đúng API Windows dùng để liệt kê ổ;
-/// không dò tay từng chữ cái bằng `fs::metadata` vì cách đó chậm và trả sai loại ổ.
-#[tauri::command]
-pub fn fs_list_drives() -> Vec<DriveInfo> {
+#[cfg(windows)]
+fn list_drives_sync() -> Vec<DriveInfo> {
     use windows_sys::Win32::Storage::FileSystem::{
         GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
     };
@@ -491,7 +623,8 @@ pub fn fs_list_drives() -> Vec<DriveInfo> {
             .chain(std::iter::once(0))
             .collect();
 
-        let kind = match unsafe { GetDriveTypeW(root.as_ptr()) } {
+        let drive_type = unsafe { GetDriveTypeW(root.as_ptr()) };
+        let kind = match drive_type {
             DRIVE_FIXED => "fixed",
             DRIVE_REMOVABLE => "removable",
             DRIVE_REMOTE => "network",
@@ -500,26 +633,29 @@ pub fn fs_list_drives() -> Vec<DriveInfo> {
             _ => "unknown",
         };
 
-        // Ổ CD-ROM trống hay ổ mạng vừa ngắt kết nối làm hàm này fail — không phải lỗi,
-        // chỉ đơn giản là không có tên volume để hiện.
-        let mut name_buf = [0u16; 128];
-        let ok = unsafe {
-            GetVolumeInformationW(
-                root.as_ptr(),
-                name_buf.as_mut_ptr(),
-                name_buf.len() as u32,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        let label = if ok != 0 {
-            let len = name_buf.iter().position(|&c| c == 0).unwrap_or(0);
-            String::from_utf16_lossy(&name_buf[..len])
-        } else {
+        // Avoid blocking for 20-30s querying volume labels on disconnected network/optical drives.
+        let label = if drive_type == DRIVE_REMOTE || drive_type == DRIVE_CDROM {
             String::new()
+        } else {
+            let mut name_buf = [0u16; 128];
+            let ok = unsafe {
+                GetVolumeInformationW(
+                    root.as_ptr(),
+                    name_buf.as_mut_ptr(),
+                    name_buf.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if ok != 0 {
+                let len = name_buf.iter().position(|&c| c == 0).unwrap_or(0);
+                String::from_utf16_lossy(&name_buf[..len])
+            } else {
+                String::new()
+            }
         };
 
         drives.push(DriveInfo {
@@ -530,6 +666,21 @@ pub fn fs_list_drives() -> Vec<DriveInfo> {
     }
 
     drives
+}
+
+#[cfg(not(windows))]
+fn list_drives_sync() -> Vec<DriveInfo> {
+    Vec::new()
+}
+
+/// Liệt kê các ổ đĩa đang gắn — nguồn cho dropdown chọn ổ trong Explorer.
+///
+/// Chạy bất đồng bộ trên worker thread để không bao giờ chặn luồng UI chính.
+#[tauri::command]
+pub async fn fs_list_drives() -> Vec<DriveInfo> {
+    tauri::async_runtime::spawn_blocking(list_drives_sync)
+        .await
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

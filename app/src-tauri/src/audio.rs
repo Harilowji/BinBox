@@ -25,37 +25,72 @@ pub struct AudioLevels {
     pub levels: Vec<u8>,
 }
 
+struct GateState {
+    count: usize,
+    stopped: bool,
+}
+
 struct ActiveGate {
-    count: Mutex<usize>,
+    state: Mutex<GateState>,
     cv: Condvar,
 }
 
 impl ActiveGate {
     fn new() -> Self {
         Self {
-            count: Mutex::new(0),
+            state: Mutex::new(GateState { count: 0, stopped: false }),
             cv: Condvar::new(),
         }
     }
 
     fn set_active(&self, active: bool) {
-        let mut guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stopped {
+            return;
+        }
         if active {
-            *guard = guard.saturating_add(1);
+            guard.count = guard.count.saturating_add(1);
             self.cv.notify_all();
         } else {
-            *guard = guard.saturating_sub(1);
+            guard.count = guard.count.saturating_sub(1);
         }
     }
 
     fn is_active(&self) -> bool {
-        *self.count.lock().unwrap_or_else(|e| e.into_inner()) > 0
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !guard.stopped && guard.count > 0
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).stopped
+    }
+
+    fn stop(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.stopped = true;
+        guard.count = 0;
+        self.cv.notify_all();
     }
 
     /// Blocks in kernel sleep (0 wakeups/sec) while no consumer is mounted/focused.
-    fn wait_until_active(&self) {
-        let guard = self.count.lock().unwrap_or_else(|e| e.into_inner());
-        drop(self.cv.wait_while(guard, |c| *c == 0));
+    /// Returns `false` if shutdown was signaled.
+    fn wait_until_active(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .cv
+            .wait_while(guard, |st| !st.stopped && st.count == 0)
+            .unwrap_or_else(|e| e.into_inner());
+        !guard.stopped
+    }
+}
+
+/// Signals audio loopback and WinRT media workers to stop cleanly during app exit.
+pub fn shutdown() {
+    if let Some(gate) = AUDIO_GATE.get() {
+        gate.stop();
+    }
+    if let Some(gate) = MEDIA_GATE.get() {
+        gate.stop();
     }
 }
 
@@ -132,32 +167,34 @@ fn media_is_active() -> bool {
 /// Worker tách riêng để lời gọi từ giao diện luôn trả ngay, không bị chờ WinRT.
 #[tauri::command]
 pub fn now_playing() -> Option<NowPlaying> {
-    let media_state = MEDIA_STATE
+    MEDIA_STATE
         .get_or_init(|| {
             let state = Arc::new(Mutex::new(MediaState::default()));
             let worker = Arc::clone(&state);
             std::thread::spawn(move || media_forever(worker));
             state
         })
-        .clone();
-    let now_playing = media_state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .now_playing
-        .clone();
-    now_playing
+        .clone()
 }
 
 #[cfg(target_os = "windows")]
 fn media_forever(state: Arc<Mutex<MediaState>>) {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.is_err() {
         return;
     }
     loop {
+        if media_gate().is_stopped() {
+            break;
+        }
         if !media_is_active() {
-            media_gate().wait_until_active();
+            if !media_gate().wait_until_active() {
+                break;
+            }
             continue;
         }
         let next = current_media().ok().flatten();
@@ -176,6 +213,7 @@ fn media_forever(state: Arc<Mutex<MediaState>>) {
         drop(guard);
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
+    unsafe { CoUninitialize() };
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -224,7 +262,7 @@ fn session_media(session: &windows::Media::Control::GlobalSystemMediaTransportCo
 
 #[cfg(target_os = "windows")]
 fn capture_forever(state: Arc<Mutex<AudioState>>) {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
     // Thread worker sống suốt vòng đời app, nên chỉ cân bằng COM một lần. Nếu endpoint đổi
     // hay Audio Service restart thì phần dưới reconnect, không tăng thêm COM init count.
@@ -232,9 +270,15 @@ fn capture_forever(state: Arc<Mutex<AudioState>>) {
         return;
     }
     loop {
+        if audio_gate().is_stopped() {
+            set_levels(&state, [0; BARS]);
+            break;
+        }
         if !audio_is_active() {
             set_levels(&state, [0; BARS]);
-            audio_gate().wait_until_active();
+            if !audio_gate().wait_until_active() {
+                break;
+            }
             continue;
         }
         // Ví dụ đổi thiết bị phát hoặc audio service vừa restart: mở lại sau một nhịp,
@@ -243,6 +287,7 @@ fn capture_forever(state: Arc<Mutex<AudioState>>) {
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
     }
+    unsafe { CoUninitialize() };
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -321,14 +366,25 @@ fn update_levels(
     frames: u32,
     format: &windows::Win32::Media::Audio::WAVEFORMATEX,
 ) {
+    const WAVE_FORMAT_PCM: u16 = 1;
     let channels = usize::from(format.nChannels.max(1));
-    let bytes_per_sample = usize::from(format.nBlockAlign) / channels;
-    let samples = frames as usize * channels;
+    let block_align = usize::from(format.nBlockAlign);
+    if block_align == 0 || block_align % channels != 0 {
+        return;
+    }
+    let bytes_per_sample = block_align / channels;
+    let Some(samples) = (frames as usize).checked_mul(channels) else {
+        return;
+    };
+    let Some(total_bytes) = samples.checked_mul(bytes_per_sample) else {
+        return;
+    };
     if samples == 0 || !(bytes_per_sample == 2 || bytes_per_sample == 4) {
         return;
     }
+    let is_int_pcm = format.wFormatTag == WAVE_FORMAT_PCM;
 
-    let source = unsafe { std::slice::from_raw_parts(data, samples * bytes_per_sample) };
+    let source = unsafe { std::slice::from_raw_parts(data, total_bytes) };
     let mut next = [0u8; BARS];
     for (bar, target) in next.iter_mut().enumerate() {
         let start = bar * samples / BARS;
@@ -339,6 +395,10 @@ fn update_levels(
             .take(end - start)
             .map(|sample| match bytes_per_sample {
                 2 => i16::from_le_bytes([sample[0], sample[1]]) as f32 / i16::MAX as f32,
+                4 if is_int_pcm => {
+                    i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]) as f32
+                        / i32::MAX as f32
+                }
                 _ => f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]),
             })
             .filter(|sample| sample.is_finite())
